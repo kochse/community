@@ -64,11 +64,28 @@ a {
   height: 28px;
   border-radius: 50%;
 }
+.account {
+  min-width: 0;
+}
 .account-link {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   color: var(--text);
+}
+.account-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account button {
+  flex-shrink: 0;
+}
+@media (max-width: 480px) {
+  .account-name {
+    display: none;
+  }
 }
 .profile {
   display: flex;

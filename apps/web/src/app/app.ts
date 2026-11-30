@@ -13,8 +13,10 @@ import { Auth } from "./auth.service";
           <a routerLink="/profile" class="account-link">
             @if (user.image) {
               <img class="avatar" [src]="user.image" alt="" referrerpolicy="no-referrer" />
+            } @else {
+              <span class="avatar placeholder">{{ user.name.charAt(0).toUpperCase() }}</span>
             }
-            <span>{{ user.name }}</span>
+            <span class="account-name">{{ user.name }}</span>
           </a>
           <button type="button" class="link" (click)="auth.signOut()">Sign out</button>
         } @else if (!auth.loading()) {
