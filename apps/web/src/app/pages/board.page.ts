@@ -2,6 +2,7 @@ import { Component, inject, input, signal } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Router, RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
+import { Auth } from "../auth.service";
 import { TimeAgoPipe } from "../time-ago.pipe";
 
 @Component({
@@ -36,32 +37,30 @@ import { TimeAgoPipe } from "../time-ago.pipe";
 
       <section class="card">
         <h2>New thread</h2>
-        <form (ngSubmit)="create()" class="form">
-          <label>Title <input name="title" [(ngModel)]="title" required maxlength="200" /></label>
-          <label
-            >Your name
-            <input
-              name="author"
-              [ngModel]="api.author()"
-              (ngModelChange)="api.setAuthor($event)"
-              required
-              maxlength="80"
-            />
-          </label>
-          <label
-            >Message <textarea name="body" [(ngModel)]="body" required rows="5"></textarea>
-          </label>
-          @if (error()) {
-            <p class="error">{{ error() }}</p>
-          }
-          <button type="submit" [disabled]="busy()">Post thread</button>
-        </form>
+        @if (auth.user()) {
+          <form (ngSubmit)="create()" class="form">
+            <label>Title <input name="title" [(ngModel)]="title" required maxlength="200" /></label>
+            <label
+              >Message <textarea name="body" [(ngModel)]="body" required rows="5"></textarea>
+            </label>
+            @if (error()) {
+              <p class="error">{{ error() }}</p>
+            }
+            <button type="submit" [disabled]="busy()">Post thread</button>
+          </form>
+        } @else {
+          <p class="muted">
+            <button type="button" (click)="auth.signInWithGoogle()">Sign in with Google</button>
+            to post.
+          </p>
+        }
       </section>
     }
   `,
 })
 export class BoardPage {
   protected readonly api = inject(Api);
+  protected readonly auth = inject(Auth);
   readonly #router = inject(Router);
   readonly slug = input.required<string>();
   protected readonly data = this.api.board(this.slug);
@@ -77,7 +76,6 @@ export class BoardPage {
     try {
       const thread = await this.api.createThread(this.slug(), {
         title: this.title.trim(),
-        author: this.api.author().trim(),
         body: this.body.trim(),
       });
       await this.#router.navigate(["/t", thread.id]);

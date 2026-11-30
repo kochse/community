@@ -1,12 +1,18 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as Redacted from "effect/Redacted";
+import { type Auth, makeAuth } from "./auth.ts";
 import { Database } from "./database.ts";
+import { Avatars } from "./storage.ts";
 import {
   Board,
   BoardWithThreads,
@@ -16,6 +22,7 @@ import {
   Post,
   Thread,
   ThreadWithPosts,
+  Unauthorized,
 } from "./domain.ts";
 
 const HttpPlatformStub = Layer.succeed(HttpPlatform.HttpPlatform, {
@@ -81,6 +88,9 @@ const toPost = (r: PostRow) =>
     createdAt: r.created_at,
   });
 
+const json = (status: number, body: unknown) =>
+  HttpServerResponse.fromWeb(Response.json(body, { status }));
+
 const BOARD_SELECT = `SELECT b.*, (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id) AS thread_count FROM boards b`;
 
 export default class Api extends Cloudflare.Worker<Api>()(
@@ -88,6 +98,38 @@ export default class Api extends Cloudflare.Worker<Api>()(
   { main: import.meta.url },
   Effect.gen(function* () {
     const db = yield* Cloudflare.D1.QueryDatabase(Database);
+    const avatars = yield* Cloudflare.R2.ReadWriteBucket(Avatars);
+
+    // Secrets — read from `.env` / the environment at deploy time, bound as Worker secrets.
+    const authSecret = yield* Config.Redacted("BETTER_AUTH_SECRET");
+    const googleClientId = yield* Config.String("GOOGLE_CLIENT_ID");
+    const googleClientSecret = yield* Config.Redacted("GOOGLE_CLIENT_SECRET");
+
+    let authInstance: Auth | undefined;
+    const getAuth = db.raw.pipe(
+      Effect.map(
+        (raw) =>
+          (authInstance ??= makeAuth({
+            db: raw,
+            secret: Redacted.value(authSecret),
+            googleClientId,
+            googleClientSecret: Redacted.value(googleClientSecret),
+          })),
+      ),
+    );
+
+    /** The signed-in user's display name, or `Unauthorized`. */
+    const requireAuthor = (request: HttpServerRequest.HttpServerRequest) =>
+      Effect.gen(function* () {
+        const betterAuth = yield* getAuth;
+        const session = yield* Effect.promise(() =>
+          betterAuth.api.getSession({ headers: new Headers(request.headers) }),
+        );
+        if (!session) {
+          return yield* Effect.fail(new Unauthorized({ message: "Sign in to post." }));
+        }
+        return session.user.name;
+      });
 
     const findBoard = (slug: string) =>
       db
@@ -204,8 +246,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
             });
           }),
         )
-        .handle("create", ({ params, payload }) =>
+        .handle("create", ({ params, payload, request }) =>
           Effect.gen(function* () {
+            const author = yield* requireAuthor(request);
             const board = yield* findBoard(params.slug);
             const now = new Date().toISOString();
             const id = crypto.randomUUID();
@@ -213,37 +256,120 @@ export default class Api extends Cloudflare.Worker<Api>()(
               .prepare(
                 `INSERT INTO threads (id, board_id, title, author, created_at, last_post_at, post_count) VALUES (?, ?, ?, ?, ?, ?, 0)`,
               )
-              .bind(id, board.id, payload.title, payload.author, now, now)
+              .bind(id, board.id, payload.title, author, now, now)
               .run();
-            yield* insertPost(id, payload.author, payload.body);
+            yield* insertPost(id, author, payload.body);
             return yield* findThread(id);
           }),
         ),
     );
 
     const posts = HttpApiBuilder.group(CommunityApi, "posts", (h) =>
-      h.handle("create", ({ params, payload }) =>
+      h.handle("create", ({ params, payload, request }) =>
         Effect.gen(function* () {
+          const author = yield* requireAuthor(request);
           const thread = yield* findThread(params.id);
-          return yield* insertPost(thread.id, payload.author, payload.body);
+          return yield* insertPost(thread.id, author, payload.body);
         }),
       ),
     );
 
-    return {
-      fetch: yield* HttpRouter.toHttpEffect(
-        HttpApiBuilder.layer(CommunityApi).pipe(
-          Layer.provide([boards, threads, posts]),
-          Layer.provide([Etag.layer, HttpPlatformStub, Path.layer]),
-          Layer.provide(
-            HttpRouter.cors({
-              allowedOrigins: ["*"],
-              allowedMethods: ["GET", "POST", "OPTIONS"],
-              allowedHeaders: ["Content-Type"],
-            }),
-          ),
+    const api = yield* HttpRouter.toHttpEffect(
+      HttpApiBuilder.layer(CommunityApi).pipe(
+        Layer.provide([boards, threads, posts]),
+        Layer.provide([Etag.layer, HttpPlatformStub, Path.layer]),
+        Layer.provide(
+          HttpRouter.cors({
+            allowedOrigins: ["*"],
+            allowedMethods: ["GET", "POST", "OPTIONS"],
+            allowedHeaders: ["Content-Type"],
+          }),
         ),
       ),
+    );
+
+    const AVATAR_PREFIX = "/api/avatars/";
+    const AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+    const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+    /** `POST /api/profile/avatar` — raw image body; stores it and points the user's image at it. */
+    const uploadAvatar = (webRequest: Request) =>
+      Effect.gen(function* () {
+        const betterAuth = yield* getAuth;
+        const session = yield* Effect.promise(() =>
+          betterAuth.api.getSession({ headers: webRequest.headers }),
+        );
+        if (!session) return json(401, { message: "Sign in to change your picture." });
+
+        const contentType = (webRequest.headers.get("content-type") ?? "").split(";")[0]!.trim();
+        if (!AVATAR_TYPES.has(contentType)) {
+          return json(415, { message: "Use a PNG, JPEG, WebP or GIF image." });
+        }
+        if (Number(webRequest.headers.get("content-length") ?? 0) > AVATAR_MAX_BYTES) {
+          return json(413, { message: "Image must be 2 MB or smaller." });
+        }
+        const body = yield* Effect.promise(() => webRequest.arrayBuffer());
+        if (body.byteLength === 0) return json(400, { message: "Empty upload." });
+        if (body.byteLength > AVATAR_MAX_BYTES) {
+          return json(413, { message: "Image must be 2 MB or smaller." });
+        }
+
+        const bucket = yield* avatars.raw;
+        const key = `${session.user.id}/${crypto.randomUUID()}`;
+        yield* Effect.promise(() => bucket.put(key, body, { httpMetadata: { contentType } }));
+        const image = `${AVATAR_PREFIX}${key}`;
+        yield* Effect.promise(() =>
+          betterAuth.api.updateUser({ body: { image }, headers: webRequest.headers }),
+        );
+
+        // Drop the previous upload, if it was one of ours.
+        const previous = session.user.image;
+        if (previous?.startsWith(`${AVATAR_PREFIX}${session.user.id}/`)) {
+          yield* Effect.promise(() => bucket.delete(previous.slice(AVATAR_PREFIX.length)));
+        }
+        return json(200, { image });
+      });
+
+    /** `GET /api/avatars/<userId>/<uuid>` — keys are never reused, so cache forever. */
+    const serveAvatar = (key: string) =>
+      Effect.gen(function* () {
+        const bucket = yield* avatars.raw;
+        const object = yield* Effect.promise(() => bucket.get(key));
+        if (!object) return HttpServerResponse.fromWeb(new Response("Not found", { status: 404 }));
+        return HttpServerResponse.fromWeb(
+          new Response(object.body as unknown as ReadableStream, {
+            headers: {
+              "content-type": object.httpMetadata?.contentType ?? "application/octet-stream",
+              "cache-control": "public, max-age=31536000, immutable",
+              etag: object.httpEtag,
+              "x-content-type-options": "nosniff",
+            },
+          }),
+        );
+      });
+
+    return {
+      fetch: Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const { pathname } = new URL(request.url, "http://localhost");
+        if (pathname === "/api/auth" || pathname.startsWith("/api/auth/")) {
+          const betterAuth = yield* getAuth;
+          const webRequest = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+          const response = yield* Effect.promise(() => betterAuth.handler(webRequest));
+          return HttpServerResponse.fromWeb(response);
+        }
+        if (pathname === "/api/profile/avatar" && request.method === "POST") {
+          const webRequest = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+          return yield* uploadAvatar(webRequest);
+        }
+        if (pathname.startsWith(AVATAR_PREFIX) && request.method === "GET") {
+          return yield* serveAvatar(pathname.slice(AVATAR_PREFIX.length));
+        }
+        return yield* api;
+      }),
     };
-  }).pipe(Effect.provide(Cloudflare.D1.QueryDatabaseBinding)),
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(Cloudflare.D1.QueryDatabaseBinding, Cloudflare.R2.ReadWriteBucketBinding),
+    ),
+  ),
 ) {}

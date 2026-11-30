@@ -52,6 +52,12 @@ export class NotFound extends Schema.TaggedError<NotFound>()(
   { httpApiStatus: 404 },
 ) {}
 
+export class Unauthorized extends Schema.TaggedError<Unauthorized>()(
+  "Unauthorized",
+  { message: Schema.String },
+  { httpApiStatus: 401 },
+) {}
+
 export class Conflict extends Schema.TaggedError<Conflict>()(
   "Conflict",
   { message: Schema.String },
@@ -86,18 +92,18 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
   .add(
     HttpApiEndpoint.post("create", "/api/boards/:slug/threads", {
       params: Schema.Struct({ slug: Schema.String }),
-      payload: Schema.Struct({ title: Title, author: Name, body: Body }),
+      payload: Schema.Struct({ title: Title, body: Body }),
       success: Thread,
-      error: NotFound,
+      error: [NotFound, Unauthorized],
     }),
   ) {}
 
 export class PostsGroup extends HttpApiGroup.make("posts").add(
   HttpApiEndpoint.post("create", "/api/threads/:id/posts", {
     params: Schema.Struct({ id: Schema.String }),
-    payload: Schema.Struct({ author: Name, body: Body }),
+    payload: Schema.Struct({ body: Body }),
     success: Post,
-    error: NotFound,
+    error: [NotFound, Unauthorized],
   }),
 ) {}
 

@@ -18,8 +18,10 @@ export default Alchemy.Stack(
       cwd: webDir,
       command: "pnpm run build",
       outdir: "dist/web/browser",
-      env: { API_URL: api.url.as<string>() },
-      assets: { notFoundHandling: "single-page-application" },
+      // Proxies /api/* to the Api worker so the API and auth cookies are same-origin.
+      main: new URL("./apps/web/worker.ts", import.meta.url).pathname,
+      env: { API: api, API_URL: api.url.as<string>() },
+      assets: { notFoundHandling: "single-page-application", runWorkerFirst: ["/api/*"] },
       // In `alchemy dev` the top-level env (with the local API URL) is passed to ng serve.
       dev: { command: "pnpm run start" },
     });
