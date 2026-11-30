@@ -21,6 +21,7 @@ export interface Post {
   id: string;
   threadId: string;
   author: string;
+  authorImage: string | null;
   body: string;
   createdAt: string;
 }

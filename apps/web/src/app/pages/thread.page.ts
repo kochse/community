@@ -23,8 +23,15 @@ import { TimeAgoPipe } from "../time-ago.pipe";
       <ol class="posts">
         @for (p of d.posts; track p.id; let i = $index) {
           <li class="card post">
-            <header class="muted">
-              <strong>{{ p.author }}</strong> · {{ p.createdAt | timeAgo }} · #{{ i + 1 }}
+            <header class="muted post-header">
+              @if (p.authorImage) {
+                <img class="avatar" [src]="p.authorImage" alt="" referrerpolicy="no-referrer" />
+              } @else {
+                <span class="avatar placeholder">{{ p.author.charAt(0).toUpperCase() }}</span>
+              }
+              <span>
+                <strong>{{ p.author }}</strong> · {{ p.createdAt | timeAgo }} · #{{ i + 1 }}
+              </span>
             </header>
             <p class="body">{{ p.body }}</p>
           </li>

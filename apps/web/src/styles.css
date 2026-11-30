@@ -116,6 +116,23 @@ a {
   min-width: 220px;
   margin-top: 0;
 }
+.avatar {
+  object-fit: cover;
+  flex-shrink: 0;
+}
+.avatar.placeholder {
+  display: inline-grid;
+  place-items: center;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: #fff;
+  background: var(--accent);
+}
+.post-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .brand {
   font-weight: 700;
   color: var(--text);

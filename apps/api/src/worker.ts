@@ -56,6 +56,7 @@ interface PostRow {
   id: string;
   thread_id: string;
   author: string;
+  author_image: string | null;
   body: string;
   created_at: string;
 }
@@ -84,9 +85,16 @@ const toPost = (r: PostRow) =>
     id: r.id,
     threadId: r.thread_id,
     author: r.author,
+    authorImage: r.author_image,
     body: r.body,
     createdAt: r.created_at,
   });
+
+interface Author {
+  id: string;
+  name: string;
+  image?: string | null;
+}
 
 const json = (status: number, body: unknown) =>
   HttpServerResponse.fromWeb(Response.json(body, { status }));
@@ -118,17 +126,20 @@ export default class Api extends Cloudflare.Worker<Api>()(
       ),
     );
 
-    /** The signed-in user's display name, or `Unauthorized`. */
-    const requireAuthor = (request: HttpServerRequest.HttpServerRequest) =>
+    /** The signed-in user, or `Unauthorized`. */
+    const requireAuthor = (
+      request: HttpServerRequest.HttpServerRequest,
+      message = "Sign in to post.",
+    ) =>
       Effect.gen(function* () {
         const betterAuth = yield* getAuth;
         const session = yield* Effect.promise(() =>
           betterAuth.api.getSession({ headers: new Headers(request.headers) }),
         );
         if (!session) {
-          return yield* Effect.fail(new Unauthorized({ message: "Sign in to post." }));
+          return yield* Effect.fail(new Unauthorized({ message }));
         }
-        return session.user.name;
+        return session.user;
       });
 
     const findBoard = (slug: string) =>
@@ -157,16 +168,23 @@ export default class Api extends Cloudflare.Worker<Api>()(
           ),
         );
 
-    const insertPost = (threadId: string, author: string, body: string) =>
+    const insertPost = (threadId: string, author: Author, body: string) =>
       Effect.gen(function* () {
         const now = new Date().toISOString();
-        const post = new Post({ id: crypto.randomUUID(), threadId, author, body, createdAt: now });
+        const post = new Post({
+          id: crypto.randomUUID(),
+          threadId,
+          author: author.name,
+          authorImage: author.image ?? null,
+          body,
+          createdAt: now,
+        });
         yield* db.batch([
           db
             .prepare(
-              `INSERT INTO posts (id, thread_id, author, body, created_at) VALUES (?, ?, ?, ?, ?)`,
+              `INSERT INTO posts (id, thread_id, author, author_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
             )
-            .bind(post.id, threadId, author, body, now),
+            .bind(post.id, threadId, author.name, author.id, body, now),
           db
             .prepare(
               `UPDATE threads SET post_count = post_count + 1, last_post_at = ? WHERE id = ?`,
@@ -196,8 +214,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
             return new BoardWithThreads({ board, threads: rows.results.map(toThread) });
           }),
         )
-        .handle("create", ({ payload }) =>
+        .handle("create", ({ payload, request }) =>
           Effect.gen(function* () {
+            yield* requireAuthor(request, "Sign in to create a board.");
             const existing = yield* db
               .prepare(`SELECT id FROM boards WHERE slug = ?`)
               .bind(payload.slug)
@@ -236,7 +255,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
               .bind(thread.boardId)
               .first<BoardRow>();
             const posts = yield* db
-              .prepare(`SELECT * FROM posts WHERE thread_id = ? ORDER BY created_at`)
+              .prepare(
+                `SELECT p.*, u.image AS author_image FROM posts p LEFT JOIN "user" u ON u.id = p.author_id WHERE p.thread_id = ? ORDER BY p.created_at`,
+              )
               .bind(thread.id)
               .all<PostRow>();
             return new ThreadWithPosts({
@@ -256,7 +277,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
               .prepare(
                 `INSERT INTO threads (id, board_id, title, author, created_at, last_post_at, post_count) VALUES (?, ?, ?, ?, ?, ?, 0)`,
               )
-              .bind(id, board.id, payload.title, author, now, now)
+              .bind(id, board.id, payload.title, author.name, now, now)
               .run();
             yield* insertPost(id, author, payload.body);
             return yield* findThread(id);

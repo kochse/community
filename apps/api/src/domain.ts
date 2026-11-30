@@ -31,6 +31,7 @@ export class Post extends Schema.Class<Post>("Post")({
   id: Schema.String,
   threadId: Schema.String,
   author: Schema.String,
+  authorImage: Schema.NullOr(Schema.String),
   body: Schema.String,
   createdAt: Schema.String,
 }) {}
@@ -77,7 +78,7 @@ export class BoardsGroup extends HttpApiGroup.make("boards")
     HttpApiEndpoint.post("create", "/api/boards", {
       payload: Schema.Struct({ slug: Slug, name: Name, description: Schema.String }),
       success: Board,
-      error: Conflict,
+      error: [Conflict, Unauthorized],
     }),
   ) {}
 

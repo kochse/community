@@ -2,6 +2,7 @@ import { Component, inject, signal } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Router, RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
+import { Auth } from "../auth.service";
 
 @Component({
   selector: "app-boards-page",
@@ -33,29 +34,37 @@ import { Api, errorMessage } from "../api.service";
 
     <details class="card">
       <summary>Create a board</summary>
-      <form (ngSubmit)="create()" class="form">
-        <label>Name <input name="name" [(ngModel)]="name" required maxlength="80" /></label>
-        <label
-          >Slug
-          <input
-            name="slug"
-            [(ngModel)]="slug"
-            required
-            pattern="[a-z0-9][a-z0-9-]{1,39}"
-            placeholder="my-board"
-          />
-        </label>
-        <label>Description <input name="description" [(ngModel)]="description" /></label>
-        @if (error()) {
-          <p class="error">{{ error() }}</p>
-        }
-        <button type="submit" [disabled]="busy()">Create board</button>
-      </form>
+      @if (auth.user()) {
+        <form (ngSubmit)="create()" class="form">
+          <label>Name <input name="name" [(ngModel)]="name" required maxlength="80" /></label>
+          <label
+            >Slug
+            <input
+              name="slug"
+              [(ngModel)]="slug"
+              required
+              pattern="[a-z0-9][a-z0-9-]{1,39}"
+              placeholder="my-board"
+            />
+          </label>
+          <label>Description <input name="description" [(ngModel)]="description" /></label>
+          @if (error()) {
+            <p class="error">{{ error() }}</p>
+          }
+          <button type="submit" [disabled]="busy()">Create board</button>
+        </form>
+      } @else {
+        <p class="muted">
+          <button type="button" (click)="auth.signInWithGoogle()">Sign in with Google</button>
+          to create a board.
+        </p>
+      }
     </details>
   `,
 })
 export class BoardsPage {
   readonly #api = inject(Api);
+  protected readonly auth = inject(Auth);
   readonly #router = inject(Router);
   protected readonly boards = this.#api.boards();
 
