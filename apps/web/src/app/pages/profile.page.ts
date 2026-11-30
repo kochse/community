@@ -40,12 +40,12 @@ async function toSquareWebp(file: File): Promise<Blob> {
   imports: [RouterLink, FormsModule],
   template: `
     <nav class="crumbs"><a routerLink="/">Boards</a></nav>
-    <h1>Profile</h1>
 
     @if (auth.loading() && !auth.user()) {
+      <h1>Profile</h1>
       <p class="muted">Loading…</p>
     } @else if (auth.user(); as user) {
-      <section class="card profile">
+      <header class="profile-header">
         <div class="profile-picture">
           @if (user.image) {
             <img
@@ -66,14 +66,20 @@ async function toSquareWebp(file: File): Promise<Blob> {
             />
             <span>{{ uploading() ? "Uploading…" : "Change picture" }}</span>
           </label>
-          @if (uploadError()) {
-            <p class="error">{{ uploadError() }}</p>
-          }
         </div>
+        <div class="profile-title">
+          <h1>{{ user.name }}</h1>
+          <p class="muted">{{ user.email }}</p>
+        </div>
+      </header>
+      @if (uploadError()) {
+        <p class="error">{{ uploadError() }}</p>
+      }
 
-        <form (ngSubmit)="save()" class="form profile-form">
+      <section class="card">
+        <h2>Edit profile</h2>
+        <form (ngSubmit)="save()" class="form">
           <label>Name <input name="name" [(ngModel)]="name" required maxlength="80" /></label>
-          <label>Email <input name="email" [value]="user.email" disabled /></label>
           @if (saveError()) {
             <p class="error">{{ saveError() }}</p>
           }
@@ -83,6 +89,7 @@ async function toSquareWebp(file: File): Promise<Blob> {
         </form>
       </section>
     } @else {
+      <h1>Profile</h1>
       <p class="muted">
         <button type="button" (click)="auth.signInWithGoogle()">Sign in with Google</button>
         to see your profile.

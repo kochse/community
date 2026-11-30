@@ -87,11 +87,22 @@ a {
     display: none;
   }
 }
-.profile {
+.profile-header {
   display: flex;
-  flex-wrap: wrap;
-  gap: 24px;
-  align-items: flex-start;
+  align-items: center;
+  gap: 20px;
+  margin: 16px 0;
+}
+.profile-title {
+  min-width: 0;
+}
+.profile-title h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.profile-title p {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 .profile-picture {
   display: grid;
@@ -127,11 +138,6 @@ a {
 .upload:has(input:focus-visible) span {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-}
-.profile-form {
-  flex: 1;
-  min-width: 220px;
-  margin-top: 0;
 }
 .avatar {
   object-fit: cover;
