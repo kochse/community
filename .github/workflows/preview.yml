@@ -1,0 +1,19 @@
+name: Preview
+
+on: 
+  pull_request:
+    types: []
+
+concurrency:
+
+permissions: 
+
+
+env:
+
+jobs:
+  deploy:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.GITHUB_TOKEN }}
