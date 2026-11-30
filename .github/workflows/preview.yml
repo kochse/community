@@ -2,14 +2,16 @@ name: Preview
 
 on: 
   pull_request:
-    types: []
+    types: [opened, reopened, synchronize, closed]
 
-concurrency:
+concurrency: preview-${{ github.event.number }}
 
 permissions: 
+  contents: read
 
 
 env:
+  STAGE: pr-${{ github.event.number }}
 
 jobs:
   deploy:
@@ -17,3 +19,31 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.GITHUB_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MAX_UPLOAD_BYTES: ${{ secrets.GITHUB_TOKEN }}
+      WEBHOOK_KEY: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/actions-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm alchemy deploy --stage $STAGE --yes
+      
+  clenup:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.GITHUB_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/actions-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.22.3
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm alchemy destroy --stage $STAGE --yes
