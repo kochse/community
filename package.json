@@ -1,0 +1,36 @@
+{
+  "name": "community",
+  "version": "1.0.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "dev": "alchemy dev",
+    "deploy": "alchemy deploy",
+    "destroy": "alchemy destroy",
+    "build": "pnpm --filter @community/web build",
+    "typecheck": "tsc -p . && pnpm --filter @community/web exec tsc -p tsconfig.app.json --noEmit",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@effect/platform-bun": "^4.1.7",
+    "@effect/platform-node": "^4.1.7",
+    "@types/node": "^26.6.11",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.7",
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.95.0",
+    "typescript": "~6.0.3"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.23.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.23.0"
+}
