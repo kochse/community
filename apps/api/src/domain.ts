@@ -22,6 +22,7 @@ export class Thread extends Schema.Class<Thread>("Thread")({
   boardId: Schema.String,
   title: Schema.String,
   author: Schema.String,
+  authorImage: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   lastPostAt: Schema.String,
   postCount: Schema.Number,

@@ -23,7 +23,12 @@ import { TimeAgoPipe } from "../time-ago.pipe";
         @for (t of d.threads; track t.id) {
           <li>
             <a [routerLink]="['/t', t.id]" class="row">
-              <div>
+              @if (t.authorImage) {
+                <img class="avatar" [src]="t.authorImage" alt="" referrerpolicy="no-referrer" />
+              } @else {
+                <span class="avatar placeholder">{{ t.author.charAt(0).toUpperCase() }}</span>
+              }
+              <div class="row-main">
                 <strong>{{ t.title }}</strong>
                 <div class="muted">by {{ t.author }} · last post {{ t.lastPostAt | timeAgo }}</div>
               </div>

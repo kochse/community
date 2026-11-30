@@ -189,6 +189,10 @@ h2 {
 .row:hover {
   background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
+.row-main {
+  flex: 1;
+  min-width: 0;
+}
 .pill {
   font-size: 0.8rem;
   color: var(--muted);

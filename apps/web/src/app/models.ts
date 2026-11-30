@@ -12,6 +12,7 @@ export interface Thread {
   boardId: string;
   title: string;
   author: string;
+  authorImage: string | null;
   createdAt: string;
   lastPostAt: string;
   postCount: number;

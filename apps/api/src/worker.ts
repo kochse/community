@@ -48,6 +48,7 @@ interface ThreadRow {
   board_id: string;
   title: string;
   author: string;
+  author_image: string | null;
   created_at: string;
   last_post_at: string;
   post_count: number;
@@ -76,6 +77,7 @@ const toThread = (r: ThreadRow) =>
     boardId: r.board_id,
     title: r.title,
     author: r.author,
+    authorImage: r.author_image,
     createdAt: r.created_at,
     lastPostAt: r.last_post_at,
     postCount: r.post_count,
@@ -98,6 +100,8 @@ interface Author {
 
 const json = (status: number, body: unknown) =>
   HttpServerResponse.fromWeb(Response.json(body, { status }));
+
+const THREAD_SELECT = `SELECT t.*, u.image AS author_image FROM threads t LEFT JOIN "user" u ON u.id = t.author_id`;
 
 const BOARD_SELECT = `SELECT b.*, (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id) AS thread_count FROM boards b`;
 
@@ -157,7 +161,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
 
     const findThread = (id: string) =>
       db
-        .prepare(`SELECT * FROM threads WHERE id = ?`)
+        .prepare(`${THREAD_SELECT} WHERE t.id = ?`)
         .bind(id)
         .first<ThreadRow>()
         .pipe(
@@ -207,7 +211,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
             const board = yield* findBoard(params.slug);
             const rows = yield* db
               .prepare(
-                `SELECT * FROM threads WHERE board_id = ? ORDER BY last_post_at DESC LIMIT 100`,
+                `${THREAD_SELECT} WHERE t.board_id = ? ORDER BY t.last_post_at DESC LIMIT 100`,
               )
               .bind(board.id)
               .all<ThreadRow>();
@@ -275,9 +279,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
             const id = crypto.randomUUID();
             yield* db
               .prepare(
-                `INSERT INTO threads (id, board_id, title, author, created_at, last_post_at, post_count) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+                `INSERT INTO threads (id, board_id, title, author, author_id, created_at, last_post_at, post_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
               )
-              .bind(id, board.id, payload.title, author.name, now, now)
+              .bind(id, board.id, payload.title, author.name, author.id, now, now)
               .run();
             yield* insertPost(id, author, payload.body);
             return yield* findThread(id);
