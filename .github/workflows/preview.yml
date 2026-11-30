@@ -23,7 +23,7 @@ jobs:
       WEBHOOK_KEY: ${{ secrets.WEBHOOK_KEY }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/actions-setup@v6
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24.22.3
@@ -39,7 +39,7 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/actions-setup@v6
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
         with:
           node-version: 24.22.3
