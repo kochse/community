@@ -51,7 +51,7 @@ import { TimeAgoPipe } from "../time-ago.pipe";
             @if (error()) {
               <p class="error">{{ error() }}</p>
             }
-            <button type="submit" [disabled]="busy()">Post thread 123456</button>
+            <button type="submit" [disabled]="busy()">Post thread 78</button>
           </form>
         } @else {
           <p class="muted">
