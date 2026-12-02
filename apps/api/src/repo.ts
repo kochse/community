@@ -1023,6 +1023,68 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       if (asModerator) yield* logMod(actor, "thread.delete", "thread", id, thread.title);
     });
 
+  /** Moves a thread to another board (moderators only). */
+  const moveThread = (actor: Actor, id: string, boardSlug: string) =>
+    Effect.gen(function* () {
+      yield* requireModerator(actor);
+      const thread = yield* findThread(id);
+      const targetBoard = yield* findBoard(boardSlug);
+      if (thread.boardId === targetBoard.id) return yield* findThread(id, actor);
+      yield* run(`UPDATE threads SET board_id = ? WHERE id = ?`, targetBoard.id, id);
+      yield* logMod(actor, "thread.move", "thread", id, `${thread.title} → ${targetBoard.name}`);
+      return yield* findThread(id, actor);
+    });
+
+  /** Merges `sourceId` into `targetId`, moving all posts, followers, bookmarks, tags and notifications. */
+  const mergeThread = (actor: Actor, sourceId: string, targetId: string) =>
+    Effect.gen(function* () {
+      yield* requireModerator(actor);
+      if (sourceId === targetId) {
+        return yield* Effect.fail(new BadRequest({ message: m("cannotMergeSelf") }));
+      }
+      const source = yield* findThread(sourceId);
+      const target = yield* findThread(targetId);
+      const sourceOpening = yield* first<{ id: string }>(
+        `SELECT id FROM posts WHERE thread_id = ? ORDER BY created_at, id LIMIT 1`,
+        sourceId,
+      );
+      const mergedTags = [...new Set([...target.tags, ...source.tags])].slice(0, 5);
+      yield* batch([
+        ...(sourceOpening
+          ? [stmt(`UPDATE search_fts SET title = '' WHERE post_id = ?`, sourceOpening.id)]
+          : []),
+        stmt(`UPDATE posts SET thread_id = ? WHERE thread_id = ?`, targetId, sourceId),
+        stmt(`UPDATE notifications SET thread_id = ? WHERE thread_id = ?`, targetId, sourceId),
+        stmt(
+          `INSERT OR IGNORE INTO thread_subscriptions (user_id, thread_id, created_at)
+           SELECT user_id, ?, created_at FROM thread_subscriptions WHERE thread_id = ?`,
+          targetId,
+          sourceId,
+        ),
+        stmt(
+          `INSERT OR IGNORE INTO bookmarks (user_id, thread_id, created_at)
+           SELECT user_id, ?, created_at FROM bookmarks WHERE thread_id = ?`,
+          targetId,
+          sourceId,
+        ),
+        ...mergedTags.map((tag) =>
+          stmt(`INSERT OR IGNORE INTO thread_tags (thread_id, tag) VALUES (?, ?)`, targetId, tag),
+        ),
+        stmt(
+          `UPDATE threads SET
+             post_count = (SELECT COUNT(*) FROM posts WHERE thread_id = ?),
+             last_post_at = COALESCE((SELECT MAX(created_at) FROM posts WHERE thread_id = ?), created_at)
+           WHERE id = ?`,
+          targetId,
+          targetId,
+          targetId,
+        ),
+        stmt(`DELETE FROM threads WHERE id = ?`, sourceId),
+      ]);
+      yield* logMod(actor, "thread.merge", "thread", targetId, `${source.title} → ${target.title}`);
+      return yield* findThread(targetId, actor);
+    });
+
   const moderateThread = (
     actor: Actor,
     id: string,
@@ -2444,6 +2506,8 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     createThread,
     updateThread,
     deleteThread,
+    moveThread,
+    mergeThread,
     moderateThread,
     solveThread,
     getPost,

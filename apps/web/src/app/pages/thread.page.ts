@@ -15,6 +15,7 @@ import { Auth } from "../auth.service";
 import { I18n } from "../i18n";
 import {
   type Board,
+  type FeedThread,
   type LiveEvent,
   type Poll,
   type Post,
@@ -159,8 +160,61 @@ const isEditable = (el: EventTarget | null) =>
             <button type="button" class="link" (click)="moderate({ locked: !th.locked })">
               {{ th.locked ? t("thread.unlock") : t("thread.lock") }}
             </button>
+            <button type="button" class="link" (click)="toggleMove()">
+              {{ t("thread.move") }}
+            </button>
+            <button type="button" class="link" (click)="toggleMerge()">
+              {{ t("thread.merge") }}
+            </button>
           }
         </div>
+      }
+      @if (moving()) {
+        <form class="card form" (ngSubmit)="moveThread()">
+          <label
+            >{{ t("thread.moveTo") }}
+            <select name="moveBoard" [(ngModel)]="moveBoardSlug" required>
+              @for (b of otherBoards(); track b.id) {
+                <option [value]="b.slug">{{ b.name }}</option>
+              }
+            </select>
+          </label>
+          <div class="actions">
+            <button type="submit" [disabled]="!moveBoardSlug">{{ t("thread.move") }}</button>
+            <button type="button" class="secondary" (click)="moving.set(false)">
+              {{ t("common.cancel") }}
+            </button>
+          </div>
+        </form>
+      }
+      @if (merging()) {
+        <form class="card form" (ngSubmit)="mergeThread()">
+          <label
+            >{{ t("thread.mergeInto") }}
+            <select name="mergePick" [(ngModel)]="mergeTarget">
+              <option value="">{{ t("thread.mergeSelect") }}</option>
+              @for (item of mergeCandidates(); track item.thread.id) {
+                <option [value]="item.thread.id">
+                  {{ item.thread.title }} ({{ item.boardName }})
+                </option>
+              }
+            </select>
+          </label>
+          <input
+            name="mergeManual"
+            [(ngModel)]="mergeManual"
+            [placeholder]="t('thread.mergePlaceholder')"
+            [attr.aria-label]="t('thread.mergePlaceholder')"
+          />
+          <div class="actions">
+            <button type="submit" [disabled]="!resolvedMergeTarget()">
+              {{ t("thread.merge") }}
+            </button>
+            <button type="button" class="secondary" (click)="merging.set(false)">
+              {{ t("common.cancel") }}
+            </button>
+          </div>
+        </form>
       }
       @if (actionError()) {
         <p class="error" role="alert">{{ actionError() }}</p>
@@ -587,7 +641,13 @@ export class ThreadPage {
         case "thread": {
           const page = await this.#api.thread(this.id());
           this.thread.set(page.thread);
+          this.board.set(page.board);
+          this.#nav.board.set(page.board.slug);
           this.poll.set(page.poll);
+          if (!this.nextCursor()) {
+            this.posts.set(page.posts);
+            this.nextCursor.set(page.nextCursor);
+          }
           break;
         }
         case "thread-deleted":
@@ -824,6 +884,80 @@ export class ThreadPage {
         }),
       );
       this.editingTitle.set(false);
+    });
+  }
+
+  protected readonly moving = signal(false);
+  protected readonly merging = signal(false);
+  protected readonly allBoards = signal<Board[]>([]);
+  protected readonly mergeCandidates = signal<FeedThread[]>([]);
+  protected moveBoardSlug = "";
+  protected mergeTarget = "";
+  protected mergeManual = "";
+
+  protected readonly otherBoards = computed(() => {
+    const currentId = this.board()?.id;
+    return this.allBoards().filter((b) => b.id !== currentId);
+  });
+
+  protected resolvedMergeTarget(): string {
+    const manual = this.mergeManual.trim();
+    if (manual) {
+      const m = /\/t\/([^/?#]+)/.exec(manual);
+      return m ? decodeURIComponent(m[1]!) : manual;
+    }
+    return this.mergeTarget;
+  }
+
+  protected async toggleMove() {
+    this.merging.set(false);
+    if (this.moving()) return this.moving.set(false);
+    this.moving.set(true);
+    await this.#act(async () => {
+      const res = await fetch("/api/boards");
+      if (res.ok) {
+        const list = (await res.json()) as Board[];
+        this.allBoards.set(list);
+        const first = list.find((b) => b.id !== this.board()?.id);
+        this.moveBoardSlug = first?.slug ?? "";
+      }
+    });
+  }
+
+  protected async toggleMerge() {
+    this.moving.set(false);
+    if (this.merging()) return this.merging.set(false);
+    this.merging.set(true);
+    this.mergeTarget = "";
+    this.mergeManual = "";
+    await this.#act(async () => {
+      const page = await this.#api.feed({ filter: "active" });
+      this.mergeCandidates.set(page.items.filter((i) => i.thread.id !== this.id()));
+    });
+  }
+
+  protected moveThread() {
+    if (!this.moveBoardSlug) return;
+    return this.#act(async () => {
+      const updated = await this.#api.moveThread(this.id(), this.moveBoardSlug);
+      this.thread.set(updated);
+      const target = this.allBoards().find((b) => b.slug === this.moveBoardSlug);
+      if (target) {
+        this.board.set(target);
+        this.#nav.board.set(target.slug);
+      }
+      this.moving.set(false);
+    });
+  }
+
+  protected mergeThread() {
+    const targetId = this.resolvedMergeTarget();
+    if (!targetId) return;
+    if (!confirm(this.t("thread.confirmMerge"))) return;
+    return this.#act(async () => {
+      const target = await this.#api.mergeThread(this.id(), targetId);
+      this.merging.set(false);
+      await this.#router.navigate(["/t", target.id]);
     });
   }
 

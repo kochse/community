@@ -378,6 +378,18 @@ const en = {
   "mod.privateMessage": "private message",
   "mod.deleteMessage": "Delete message",
   "log.message.delete": "deleted a private message",
+
+  // Move & merge threads
+  "thread.move": "Move",
+  "thread.moveTo": "Move to board",
+  "thread.merge": "Merge",
+  "thread.mergeInto": "Merge into thread",
+  "thread.mergeSelect": "Choose a thread…",
+  "thread.mergePlaceholder": "Or paste a thread URL or ID",
+  "thread.confirmMerge":
+    "Move all posts from this thread into the target thread and delete this thread?",
+  "log.thread.move": "moved a thread",
+  "log.thread.merge": "merged threads",
 };
 
 export type Key = keyof typeof en;
@@ -741,6 +753,17 @@ const de: { [K in Key]: Entry<K> } = {
   "mod.privateMessage": "private Nachricht",
   "mod.deleteMessage": "Nachricht löschen",
   "log.message.delete": "hat eine private Nachricht gelöscht",
+
+  "thread.move": "Verschieben",
+  "thread.moveTo": "In Board verschieben",
+  "thread.merge": "Zusammenführen",
+  "thread.mergeInto": "Zusammenführen mit Thread",
+  "thread.mergeSelect": "Thread auswählen…",
+  "thread.mergePlaceholder": "Oder Thread-URL oder ID einfügen",
+  "thread.confirmMerge":
+    "Alle Beiträge dieses Threads in den Ziel-Thread verschieben und diesen Thread löschen?",
+  "log.thread.move": "hat einen Thread verschoben",
+  "log.thread.merge": "hat Threads zusammengeführt",
 };
 
 const dictionaries: Record<Lang, { [K in Key]: Entry<K> }> = { en, de };

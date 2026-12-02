@@ -262,6 +262,14 @@ export class Api {
     return firstValueFrom(this.#http.patch<Thread>(`/api/threads/${id}/moderation`, input));
   }
 
+  moveThread(id: string, boardSlug: string) {
+    return firstValueFrom(this.#http.post<Thread>(`/api/threads/${id}/move`, { boardSlug }));
+  }
+
+  mergeThread(id: string, targetThreadId: string) {
+    return firstValueFrom(this.#http.post<Thread>(`/api/threads/${id}/merge`, { targetThreadId }));
+  }
+
   solveThread(id: string, postId: string | null) {
     return firstValueFrom(this.#http.put<Thread>(`/api/threads/${id}/solution`, { postId }));
   }

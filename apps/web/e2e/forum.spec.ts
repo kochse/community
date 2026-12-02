@@ -274,3 +274,33 @@ test("admins can set a board thread template that pre-fills new threads", async 
   await page.goto("/b/help");
   await expect(page.locator("app-composer textarea")).toHaveValue("## Problem\n\n## Steps");
 });
+
+test("moderators can move a thread to another board and merge duplicate threads", async ({
+  page,
+}) => {
+  await login(page, "admin", "/b/general");
+  await page.getByText("Topic 1").click();
+
+  // Move "Topic 1" from General to Help.
+  await page.getByRole("button", { name: "Move", exact: true }).click();
+  await page.getByLabel("Move to board").selectOption("help");
+  await page.locator("form.card").getByRole("button", { name: "Move" }).click();
+  await expect(page.locator(".crumbs")).toContainText(/help/i);
+
+  // Merge "Topic 1" into "How do I deploy to Cloudflare?".
+  await page.getByRole("button", { name: "Merge", exact: true }).click();
+  await page
+    .getByLabel("Merge into thread")
+    .selectOption({ label: "How do I deploy to Cloudflare? (Help)" });
+  page.once("dialog", (d) => d.accept());
+  await page.locator("form.card").getByRole("button", { name: "Merge" }).click();
+
+  await expect(page.locator("h1")).toContainText("How do I deploy to Cloudflare?");
+  await expect(page.locator(".post")).toHaveCount(3);
+  await expect(page.locator(".posts")).toContainText("Deploy notes number 1.");
+
+  // Both actions appear in the moderation log.
+  await page.goto("/mod");
+  await expect(page.locator(".log-table")).toContainText("moved a thread");
+  await expect(page.locator(".log-table")).toContainText("merged threads");
+});
