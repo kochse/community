@@ -219,6 +219,51 @@ const en = {
   "admin.table": "Show as table",
   "admin.postsOn": (p: { n: number; day: string }) =>
     `${p.n} ${p.n === 1 ? "post" : "posts"} on ${p.day}`,
+
+  // Tech community additions
+  "app.signInGithub": "Sign in with GitHub",
+  "app.theme": "Theme",
+  "app.themeSystem": "System",
+  "app.themeLight": "Light",
+  "app.themeDark": "Dark",
+  "app.rss": "RSS",
+  "app.commandPalette": "Quick jump (Ctrl+K)",
+
+  "feed.boards": "Boards",
+  "feed.active": "Active",
+  "feed.unsolved": "Unsolved",
+  "feed.following": "Following",
+  "feed.empty": "No threads here yet.",
+  "feed.clearTag": "Clear tag filter",
+  "feed.tagFilter": (p: { tag: string }) => `Tag: #${p.tag}`,
+
+  "board.template": "Thread template (optional)",
+  "board.templatePlaceholder": "## Problem\n\n## Minimal example\n",
+  "board.tags": "Tags (comma-separated, up to 5)",
+  "board.tagsPlaceholder": "typescript, cloudflare, question",
+  "board.rss": "RSS feed",
+
+  "thread.copyLink": "Copy link",
+  "thread.copied": "Copied!",
+  "thread.jumpToUnread": "Jump to first unread ↓",
+  "thread.tags": "Tags",
+
+  "code.copy": "Copy",
+  "code.copied": "Copied!",
+
+  "search.allTags": "All tags",
+
+  "palette.placeholder": "Jump to a board, action, or search…",
+  "palette.searchFor": (p: { q: string }) => `Search posts for “${p.q}”`,
+  "palette.boards": "Boards",
+  "palette.actions": "Actions",
+  "palette.home": "Home",
+  "palette.search": "Search",
+  "palette.notifications": "Notifications",
+  "palette.profile": "Profile",
+  "palette.moderation": "Moderation",
+  "palette.toggleTheme": "Switch theme (System / Light / Dark)",
+  "palette.empty": "No matches.",
 };
 
 export type Key = keyof typeof en;
@@ -419,6 +464,50 @@ const de: { [K in Key]: Entry<K> } = {
   "admin.postsPerDay": "Beiträge pro Tag, letzte 30 Tage",
   "admin.table": "Als Tabelle anzeigen",
   "admin.postsOn": (p) => `${p.n} ${p.n === 1 ? "Beitrag" : "Beiträge"} am ${p.day}`,
+
+  "app.signInGithub": "Mit GitHub anmelden",
+  "app.theme": "Design",
+  "app.themeSystem": "System",
+  "app.themeLight": "Hell",
+  "app.themeDark": "Dunkel",
+  "app.rss": "RSS",
+  "app.commandPalette": "Schnellsprung (Strg+K)",
+
+  "feed.boards": "Boards",
+  "feed.active": "Aktiv",
+  "feed.unsolved": "Ungelöst",
+  "feed.following": "Gefolgt",
+  "feed.empty": "Hier gibt es noch keine Threads.",
+  "feed.clearTag": "Tag-Filter entfernen",
+  "feed.tagFilter": (p) => `Tag: #${p.tag}`,
+
+  "board.template": "Thread-Vorlage (optional)",
+  "board.templatePlaceholder": "## Problem\n\n## Minimales Beispiel\n",
+  "board.tags": "Tags (kommagetrennt, bis zu 5)",
+  "board.tagsPlaceholder": "typescript, cloudflare, frage",
+  "board.rss": "RSS-Feed",
+
+  "thread.copyLink": "Link kopieren",
+  "thread.copied": "Kopiert!",
+  "thread.jumpToUnread": "Zum ersten ungelesenen ↓",
+  "thread.tags": "Tags",
+
+  "code.copy": "Kopieren",
+  "code.copied": "Kopiert!",
+
+  "search.allTags": "Alle Tags",
+
+  "palette.placeholder": "Zu Board, Aktion oder Suche springen…",
+  "palette.searchFor": (p) => `Nach „${p.q}“ suchen`,
+  "palette.boards": "Boards",
+  "palette.actions": "Aktionen",
+  "palette.home": "Startseite",
+  "palette.search": "Suche",
+  "palette.notifications": "Benachrichtigungen",
+  "palette.profile": "Profil",
+  "palette.moderation": "Moderation",
+  "palette.toggleTheme": "Design wechseln (System / Hell / Dunkel)",
+  "palette.empty": "Keine Treffer.",
 };
 
 const dictionaries: Record<Lang, { [K in Key]: Entry<K> }> = { en, de };

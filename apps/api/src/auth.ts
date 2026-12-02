@@ -6,6 +6,8 @@ export interface AuthConfig {
   secret: string;
   googleClientId: string;
   googleClientSecret: string;
+  githubClientId?: string;
+  githubClientSecret?: string;
 }
 
 /**
@@ -32,6 +34,14 @@ export const makeAuth = (config: AuthConfig) =>
         clientSecret: config.googleClientSecret,
         prompt: "select_account",
       },
+      ...(config.githubClientId && config.githubClientSecret
+        ? {
+            github: {
+              clientId: config.githubClientId,
+              clientSecret: config.githubClientSecret,
+            },
+          }
+        : {}),
     },
   });
 

@@ -16,11 +16,26 @@ const forwarded = (request: Request, url: URL) => {
   return headers;
 };
 
+const BOARD_FEED = /^\/b\/([^/]+)\/feed\.xml$/;
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       return env.API.fetch(new Request(request, { headers: forwarded(request, url) }));
+    }
+    if (url.pathname === "/feed.xml") {
+      return env.API.fetch(
+        new Request(new URL("/api/feed.xml", url.origin), { headers: forwarded(request, url) }),
+      );
+    }
+    const boardFeed = BOARD_FEED.exec(url.pathname);
+    if (boardFeed) {
+      return env.API.fetch(
+        new Request(new URL(`/api/boards/${boardFeed[1]}/feed.xml`, url.origin), {
+          headers: forwarded(request, url),
+        }),
+      );
     }
     const page = await env.ASSETS.fetch(request);
     if (request.method !== "GET" || !page.headers.get("content-type")?.includes("text/html")) {

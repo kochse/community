@@ -74,11 +74,35 @@ function connectLive(
   };
 }
 
+const parseTags = (raw: string) =>
+  [
+    ...new Set(
+      raw
+        .split(/[,\s]+/)
+        .map((s) =>
+          s
+            .trim()
+            .toLowerCase()
+            .replace(/^#/, "")
+            .replace(/[^a-z0-9-]/g, ""),
+        )
+        .filter((s) => /^[a-z0-9][a-z0-9-]{0,29}$/.test(s)),
+    ),
+  ].slice(0, 5);
+
+const isEditable = (el: EventTarget | null) =>
+  el instanceof HTMLElement &&
+  (el.tagName === "INPUT" ||
+    el.tagName === "TEXTAREA" ||
+    el.tagName === "SELECT" ||
+    el.isContentEditable);
+
 @Component({
   selector: "app-thread-page",
   host: {
     "(document:click)": "closePickers($event)",
     "(document:keydown.escape)": "closePickers()",
+    "(document:keydown)": "onKey($event)",
   },
   imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, Composer, Markdown, Turnstile],
   template: `
@@ -105,6 +129,13 @@ function connectLive(
             maxlength="200"
             [attr.aria-label]="t('board.threadTitle')"
           />
+          <input
+            name="tags"
+            [(ngModel)]="tagsDraft"
+            maxlength="160"
+            [placeholder]="t('board.tagsPlaceholder')"
+            [attr.aria-label]="t('board.tags')"
+          />
           <div class="actions">
             <button type="submit" [disabled]="!titleDraft.trim()">{{ t("common.save") }}</button>
             <button type="button" class="secondary" (click)="editingTitle.set(false)">
@@ -125,9 +156,23 @@ function connectLive(
             <span class="tag solved">{{ t("row.solved") }}</span>
           }
         </h1>
+        @if (th.tags.length) {
+          <div class="thread-tags">
+            @for (tag of th.tags; track tag) {
+              <a class="tag topic" [routerLink]="['/']" [queryParams]="{ tab: 'active', tag }">
+                #{{ tag }}
+              </a>
+            }
+          </div>
+        }
       }
 
       <div class="thread-tools">
+        @if (firstUnreadId(); as unreadId) {
+          <a [routerLink]="[]" [fragment]="'p-' + unreadId" (click)="jumpTo(unreadId)">
+            {{ t("thread.jumpToUnread") }}
+          </a>
+        }
         @if (th.solvedPostId) {
           <a
             [routerLink]="[]"
@@ -182,6 +227,7 @@ function connectLive(
             [id]="'p-' + p.id"
             [class.new]="isNew(p)"
             [class.answer]="p.id === th.solvedPostId"
+            [class.focused]="focusedIndex() === i"
           >
             <header class="muted post-header">
               <app-avatar [name]="p.author" [image]="p.authorImage" />
@@ -197,7 +243,15 @@ function connectLive(
                 @if (p.editedAt) {
                   · <span [title]="p.editedAt | timeAgo">{{ t("thread.edited") }}</span>
                 }
-                · #{{ i + 1 }}
+                ·
+                <button
+                  type="button"
+                  class="link permalink"
+                  [title]="t('thread.copyLink')"
+                  (click)="copyPermalink(p.id)"
+                >
+                  {{ copiedPostId() === p.id ? t("thread.copied") : "#" + (i + 1) }}
+                </button>
                 @if (isNew(p)) {
                   <span class="tag new">{{ t("thread.new") }}</span>
                 }
@@ -322,6 +376,11 @@ function connectLive(
         } @else {
           <p class="muted">
             <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+            @if (auth.config()?.githubAuth) {
+              <button type="button" class="secondary" (click)="auth.signInWithGithub()">
+                {{ t("app.signInGithub") }}
+              </button>
+            }
             {{ t("board.signInToPost") }}
           </p>
         }
@@ -348,6 +407,8 @@ export class ThreadPage {
   protected readonly loadingMore = signal(false);
   protected readonly actionError = signal("");
   protected readonly live = signal(false);
+  protected readonly copiedPostId = signal<string | null>(null);
+  protected readonly focusedIndex = signal(-1);
 
   protected readonly body = signal("");
   protected readonly token = signal("");
@@ -360,8 +421,15 @@ export class ThreadPage {
   protected readonly editDraft = signal("");
   protected readonly editingTitle = signal(false);
   protected titleDraft = "";
+  protected tagsDraft = "";
 
   readonly #userId = computed(() => this.auth.user()?.id ?? null);
+  protected readonly firstUnreadId = computed(() => {
+    const seen = this.lastReadAt();
+    const uid = this.#userId();
+    if (!uid || !seen) return null;
+    return this.posts().find((p) => p.createdAt > seen && p.authorId !== uid)?.id ?? null;
+  });
 
   constructor() {
     pageTitle(() => this.thread()?.title);
@@ -612,14 +680,49 @@ export class ThreadPage {
     );
   }
 
+  protected copyPermalink(postId: string) {
+    const url = `${location.origin}/t/${encodeURIComponent(this.id())}#p-${postId}`;
+    void navigator.clipboard?.writeText(url).catch(() => {});
+    void this.#router.navigate([], { fragment: `p-${postId}`, replaceUrl: true });
+    this.copiedPostId.set(postId);
+    setTimeout(() => {
+      if (this.copiedPostId() === postId) this.copiedPostId.set(null);
+    }, 1500);
+  }
+
+  protected onKey(event: KeyboardEvent) {
+    if (event.metaKey || event.ctrlKey || event.altKey || isEditable(event.target)) return;
+    const list = this.posts();
+    if (!list.length) return;
+    if (event.key === "j") {
+      const next = Math.min(list.length - 1, this.focusedIndex() + 1);
+      this.focusedIndex.set(next);
+      this.jumpTo(list[next]!.id);
+    } else if (event.key === "k") {
+      const prev = Math.max(0, this.focusedIndex() <= 0 ? 0 : this.focusedIndex() - 1);
+      this.focusedIndex.set(prev);
+      this.jumpTo(list[prev]!.id);
+    } else if (event.key === "r" && this.canReply()) {
+      event.preventDefault();
+      document.getElementById("reply")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      this.replyComposer()?.focus();
+    }
+  }
+
   protected startTitleEdit() {
     this.titleDraft = this.thread()!.title;
+    this.tagsDraft = this.thread()!.tags.join(", ");
     this.editingTitle.set(true);
   }
 
   protected saveTitle() {
     return this.#act(async () => {
-      this.thread.set(await this.#api.updateThread(this.id(), { title: this.titleDraft.trim() }));
+      this.thread.set(
+        await this.#api.updateThread(this.id(), {
+          title: this.titleDraft.trim(),
+          tags: parseTags(this.tagsDraft),
+        }),
+      );
       this.editingTitle.set(false);
     });
   }

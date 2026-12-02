@@ -5,9 +5,12 @@ import { t } from "./i18n";
 import type {
   Ban,
   Board,
-  ClientConfig,
-  Me,
   BoardWithThreads,
+  ClientConfig,
+  FeedFilter,
+  FeedPage,
+  GitHubPreview,
+  Me,
   Notification,
   Post,
   PostRef,
@@ -15,6 +18,7 @@ import type {
   Reaction,
   Report,
   Stats,
+  TagCount,
   Thread,
   ThreadWithPosts,
   UserProfile,
@@ -26,13 +30,38 @@ const page = (cursor?: string | null) => (cursor ? { params: { cursor } } : {});
 export class Api {
   readonly #http = inject(HttpClient);
   readonly #get = <T>(url: string, options = {}) => firstValueFrom(this.#http.get<T>(url, options));
+  readonly #unfurlCache = new Map<string, Promise<GitHubPreview | null>>();
 
   boards() {
     return httpResource<Board[]>(() => `/api/boards`);
   }
 
-  board(slug: string, cursor?: string | null) {
-    return this.#get<BoardWithThreads>(`/api/boards/${slug}`, page(cursor));
+  board(slug: string, cursor?: string | null, tag?: string | null) {
+    const params: Record<string, string> = {};
+    if (cursor) params["cursor"] = cursor;
+    if (tag) params["tag"] = tag;
+    return this.#get<BoardWithThreads>(`/api/boards/${slug}`, { params });
+  }
+
+  feed(options: { filter?: FeedFilter; tag?: string | null; cursor?: string | null } = {}) {
+    const params: Record<string, string> = {};
+    if (options.filter) params["filter"] = options.filter;
+    if (options.tag) params["tag"] = options.tag;
+    if (options.cursor) params["cursor"] = options.cursor;
+    return this.#get<FeedPage>(`/api/feed`, { params });
+  }
+
+  tags() {
+    return httpResource<TagCount[]>(() => `/api/tags`);
+  }
+
+  unfurl(url: string): Promise<GitHubPreview | null> {
+    let pending = this.#unfurlCache.get(url);
+    if (!pending) {
+      pending = this.#get<GitHubPreview>(`/api/unfurl`, { params: { url } }).catch(() => null);
+      this.#unfurlCache.set(url, pending);
+    }
+    return pending;
   }
 
   thread(id: string, cursor?: string | null) {
@@ -51,7 +80,9 @@ export class Api {
     return this.#get<PublicUser[]>(`/api/users`, { params: { q } });
   }
 
-  search(filters: Signal<{ q: string; board?: string; author?: string; solved?: boolean }>) {
+  search(
+    filters: Signal<{ q: string; board?: string; author?: string; solved?: boolean; tag?: string }>,
+  ) {
     return httpResource<PostRef[]>(() => {
       const f = filters();
       if (!f.q.trim()) return undefined;
@@ -59,6 +90,7 @@ export class Api {
       if (f.board) params["board"] = f.board;
       if (f.author) params["author"] = f.author;
       if (f.solved) params["solved"] = "true";
+      if (f.tag) params["tag"] = f.tag;
       return { url: `/api/search`, params };
     });
   }
@@ -71,7 +103,7 @@ export class Api {
     return httpResource<Stats>(() => `/api/admin/stats`);
   }
 
-  updateBoard(slug: string, input: { name?: string; description?: string }) {
+  updateBoard(slug: string, input: { name?: string; description?: string; template?: string }) {
     return firstValueFrom(this.#http.patch<Board>(`/api/boards/${slug}`, input));
   }
 
@@ -127,15 +159,18 @@ export class Api {
     return httpResource<Report[]>(() => `/api/reports`);
   }
 
-  createBoard(input: { slug: string; name: string; description: string }) {
+  createBoard(input: { slug: string; name: string; description: string; template?: string }) {
     return firstValueFrom(this.#http.post<Board>(`/api/boards`, input));
   }
 
-  createThread(slug: string, input: { title: string; body: string; turnstileToken?: string }) {
+  createThread(
+    slug: string,
+    input: { title: string; body: string; tags?: string[]; turnstileToken?: string },
+  ) {
     return firstValueFrom(this.#http.post<Thread>(`/api/boards/${slug}/threads`, input));
   }
 
-  updateThread(id: string, input: { title: string }) {
+  updateThread(id: string, input: { title: string; tags?: string[] }) {
     return firstValueFrom(this.#http.patch<Thread>(`/api/threads/${id}`, input));
   }
 

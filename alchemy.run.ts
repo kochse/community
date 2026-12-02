@@ -24,7 +24,7 @@ export default Alchemy.Stack(
       // /api/* is proxied; thread, board and profile pages get link-preview meta tags.
       assets: {
         notFoundHandling: "single-page-application",
-        runWorkerFirst: ["/api/*", "/t/*", "/b/*", "/u/*"],
+        runWorkerFirst: ["/api/*", "/feed.xml", "/t/*", "/b/*", "/u/*"],
       },
       // In `alchemy dev` the top-level env (with the local API URL) is passed to ng serve.
       dev: { command: "pnpm run start" },

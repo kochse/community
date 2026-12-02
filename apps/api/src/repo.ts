@@ -10,6 +10,8 @@ import {
   DayCount,
   BoardWithThreads,
   Conflict,
+  FeedPage,
+  FeedThread,
   Forbidden,
   Me,
   NotFound,
@@ -21,11 +23,13 @@ import {
   Report,
   type Role,
   Stats,
+  TagCount,
   Thread,
   ThreadWithPosts,
   Unauthorized,
   UserProfile,
 } from "./domain.ts";
+import type { FeedItem } from "./feed.ts";
 
 /** The subset of the Cloudflare `D1Database` binding used here. */
 export interface D1Like {
@@ -86,6 +90,7 @@ interface BoardRow {
   slug: string;
   name: string;
   description: string;
+  template: string;
   created_at: string;
   thread_count: number;
 }
@@ -142,10 +147,11 @@ const toBoard = (r: BoardRow) =>
     slug: r.slug,
     name: r.name,
     description: r.description,
+    template: r.template ?? "",
     createdAt: r.created_at,
     threadCount: r.thread_count,
   });
-const toThread = (r: ThreadRow) =>
+const toThread = (r: ThreadRow, tags: readonly string[] = []) =>
   new Thread({
     id: r.id,
     boardId: r.board_id,
@@ -161,6 +167,7 @@ const toThread = (r: ThreadRow) =>
     solvedPostId: r.solved_post_id,
     lastReadAt: r.last_read_at,
     subscribed: r.subscribed === 1,
+    tags: [...tags],
   });
 const toPostRef = (r: PostRefRow) =>
   new PostRef({
@@ -342,49 +349,95 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       Effect.map((rows) => rows.map(toBoard)),
     );
 
-  const getBoard = (slug: string, viewer: Actor | null, cursor?: string) =>
+  const tagsFor = (threadIds: readonly string[]) =>
+    Effect.gen(function* () {
+      const byThread = new Map<string, string[]>();
+      if (threadIds.length === 0) return byThread;
+      const rows = yield* all<{ thread_id: string; tag: string }>(
+        `SELECT thread_id, tag FROM thread_tags
+         WHERE thread_id IN (${threadIds.map(() => "?").join(", ")})
+         ORDER BY tag`,
+        ...threadIds,
+      );
+      for (const r of rows) {
+        const list = byThread.get(r.thread_id) ?? [];
+        list.push(r.tag);
+        byThread.set(r.thread_id, list);
+      }
+      return byThread;
+    });
+
+  const toThreads = (rows: readonly ThreadRow[]) =>
+    tagsFor(rows.map((r) => r.id)).pipe(
+      Effect.map((tags) => rows.map((r) => toThread(r, tags.get(r.id) ?? []))),
+    );
+
+  const normalizeTags = (tags?: readonly string[]) =>
+    [...new Set((tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))].slice(0, 5);
+
+  const replaceTags = (threadId: string, tags: readonly string[]) =>
+    batch([
+      stmt(`DELETE FROM thread_tags WHERE thread_id = ?`, threadId),
+      ...tags.map((tag) =>
+        stmt(`INSERT OR IGNORE INTO thread_tags (thread_id, tag) VALUES (?, ?)`, threadId, tag),
+      ),
+    ]);
+
+  const getBoard = (slug: string, viewer: Actor | null, cursor?: string, tag?: string) =>
     Effect.gen(function* () {
       const board = yield* findBoard(slug);
       const after = yield* decodeCursor(cursor, 2);
       const viewerId = viewer?.id ?? null;
+      const cleanTag = tag?.trim().toLowerCase() || null;
+      const tagClause = cleanTag
+        ? ` AND EXISTS (SELECT 1 FROM thread_tags tt WHERE tt.thread_id = t.id AND tt.tag = ?)`
+        : "";
+      const tagParam = cleanTag ? [cleanTag] : [];
       const pinned = after
         ? []
         : yield* all<ThreadRow>(
-            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 1 ORDER BY t.last_post_at DESC, t.id DESC`,
+            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 1${tagClause} ORDER BY t.last_post_at DESC, t.id DESC`,
             viewerId,
             board.id,
+            ...tagParam,
           );
       const rows = after
         ? yield* all<ThreadRow>(
-            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0
+            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0${tagClause}
                AND (t.last_post_at < ? OR (t.last_post_at = ? AND t.id < ?))
              ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?`,
             viewerId,
             board.id,
+            ...tagParam,
             after[0],
             after[0],
             after[1],
             THREADS_PER_PAGE + 1,
           )
         : yield* all<ThreadRow>(
-            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0
+            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0${tagClause}
              ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?`,
             viewerId,
             board.id,
+            ...tagParam,
             THREADS_PER_PAGE + 1,
           );
       const page = rows.slice(0, THREADS_PER_PAGE);
       const last = page.at(-1);
+      const allTags = yield* tagsFor([...pinned, ...page].map((r) => r.id));
       return new BoardWithThreads({
         board,
-        pinned: pinned.map(toThread),
-        threads: page.map(toThread),
+        pinned: pinned.map((r) => toThread(r, allTags.get(r.id) ?? [])),
+        threads: page.map((r) => toThread(r, allTags.get(r.id) ?? [])),
         nextCursor:
           rows.length > THREADS_PER_PAGE && last ? encodeCursor(last.last_post_at, last.id) : null,
       });
     });
 
-  const createBoard = (actor: Actor, input: { slug: string; name: string; description: string }) =>
+  const createBoard = (
+    actor: Actor,
+    input: { slug: string; name: string; description: string; template?: string },
+  ) =>
     Effect.gen(function* () {
       if ((yield* roleOf(actor)) !== "admin") {
         return yield* Effect.fail(new Forbidden({ message: "Only admins can create boards." }));
@@ -400,16 +453,18 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         slug: input.slug,
         name: input.name,
         description: input.description,
+        template: input.template ?? "",
         createdAt: now(),
         threadCount: 0,
       });
       yield* run(
-        `INSERT INTO boards (id, slug, name, description, created_at, position)
-         VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM boards))`,
+        `INSERT INTO boards (id, slug, name, description, template, created_at, position)
+         VALUES (?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM boards))`,
         board.id,
         board.slug,
         board.name,
         board.description,
+        board.template,
         board.createdAt,
       );
       return board;
@@ -425,15 +480,16 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const updateBoard = (
     actor: Actor,
     slug: string,
-    input: { name?: string; description?: string },
+    input: { name?: string; description?: string; template?: string },
   ) =>
     Effect.gen(function* () {
       yield* requireAdmin(actor, "Only admins can edit boards.");
       const board = yield* findBoard(slug);
       yield* run(
-        `UPDATE boards SET name = ?, description = ? WHERE id = ?`,
+        `UPDATE boards SET name = ?, description = ?, template = ? WHERE id = ?`,
         input.name ?? board.name,
         input.description ?? board.description,
+        input.template ?? board.template,
         board.id,
       );
       return yield* findBoard(slug);
@@ -479,7 +535,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     first<ThreadRow>(`${THREAD_SELECT} WHERE t.id = ?`, viewer?.id ?? null, id).pipe(
       Effect.flatMap((row) =>
         row
-          ? Effect.succeed(toThread(row))
+          ? toThreads([row]).pipe(Effect.map((list) => list[0]!))
           : Effect.fail(new NotFound({ message: `Thread "${id}" not found` })),
       ),
     );
@@ -593,7 +649,11 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       ),
     ]);
 
-  const createThread = (actor: Actor, slug: string, input: { title: string; body: string }) =>
+  const createThread = (
+    actor: Actor,
+    slug: string,
+    input: { title: string; body: string; tags?: readonly string[] },
+  ) =>
     Effect.gen(function* () {
       yield* ensureCanWrite(actor);
       const board = yield* findBoard(slug);
@@ -610,11 +670,17 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         at,
         at,
       );
+      const tags = normalizeTags(input.tags);
+      if (tags.length) yield* replaceTags(id, tags);
       yield* insertPost(actor, id, input.body, input.title, at);
       return yield* findThread(id, actor);
     });
 
-  const updateThread = (actor: Actor, id: string, input: { title: string }) =>
+  const updateThread = (
+    actor: Actor,
+    id: string,
+    input: { title: string; tags?: readonly string[] },
+  ) =>
     Effect.gen(function* () {
       yield* ensureCanWrite(actor);
       const thread = yield* findThread(id);
@@ -629,7 +695,119 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
           ? [stmt(`UPDATE search_fts SET title = ? WHERE post_id = ?`, input.title, firstPost.id)]
           : []),
       ]);
+      if (input.tags !== undefined) {
+        yield* replaceTags(id, normalizeTags(input.tags));
+      }
       return yield* findThread(id, actor);
+    });
+
+  /** Cross-board thread feed: active (all), unsolved, or followed threads, optionally filtered by tag. */
+  const listFeed = (
+    viewer: Actor | null,
+    input: { filter?: "active" | "unsolved" | "following"; tag?: string; cursor?: string } = {},
+  ) =>
+    Effect.gen(function* () {
+      const filter = input.filter ?? "active";
+      if (filter === "following" && !viewer) {
+        return yield* Effect.fail(
+          new Unauthorized({ message: "Sign in to see followed threads." }),
+        );
+      }
+      const after = yield* decodeCursor(input.cursor, 2);
+      const where: string[] = [];
+      const params: unknown[] = [viewer?.id ?? null];
+      if (filter === "unsolved") {
+        where.push("t.solved_post_id IS NULL");
+      } else if (filter === "following") {
+        where.push("s.user_id IS NOT NULL");
+      }
+      const cleanTag = input.tag?.trim().toLowerCase() || null;
+      if (cleanTag) {
+        where.push(
+          "EXISTS (SELECT 1 FROM thread_tags tt WHERE tt.thread_id = t.id AND tt.tag = ?)",
+        );
+        params.push(cleanTag);
+      }
+      if (after) {
+        where.push("(t.last_post_at < ? OR (t.last_post_at = ? AND t.id < ?))");
+        params.push(after[0], after[0], after[1]);
+      }
+      const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+      const rows = yield* all<ThreadRow & { board_slug: string; board_name: string }>(
+        `SELECT t.id, t.board_id, t.title, t.author_id, COALESCE(u.name, t.author) AS author,
+           u.image AS author_image, t.created_at, t.last_post_at, t.post_count, t.pinned, t.locked,
+           t.solved_post_id, r.last_read_at, s.user_id IS NOT NULL AS subscribed,
+           b.slug AS board_slug, b.name AS board_name
+         FROM threads t
+         CROSS JOIN (SELECT ? AS id) v
+         JOIN boards b ON b.id = t.board_id
+         LEFT JOIN "user" u ON u.id = t.author_id
+         LEFT JOIN thread_reads r ON r.thread_id = t.id AND r.user_id = v.id
+         LEFT JOIN thread_subscriptions s ON s.thread_id = t.id AND s.user_id = v.id
+         ${whereSql}
+         ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?`,
+        ...params,
+        THREADS_PER_PAGE + 1,
+      );
+      const page = rows.slice(0, THREADS_PER_PAGE);
+      const last = page.at(-1);
+      const tags = yield* tagsFor(page.map((r) => r.id));
+      return new FeedPage({
+        items: page.map(
+          (r) =>
+            new FeedThread({
+              thread: toThread(r, tags.get(r.id) ?? []),
+              boardSlug: r.board_slug,
+              boardName: r.board_name,
+            }),
+        ),
+        nextCursor:
+          rows.length > THREADS_PER_PAGE && last ? encodeCursor(last.last_post_at, last.id) : null,
+      });
+    });
+
+  /** Top tags across the community, ordered by usage count. */
+  const listTags = () =>
+    all<{ tag: string; count: number }>(
+      `SELECT tag, COUNT(*) AS count FROM thread_tags GROUP BY tag ORDER BY count DESC, tag LIMIT 30`,
+    ).pipe(Effect.map((rows) => rows.map((r) => new TagCount({ tag: r.tag, count: r.count }))));
+
+  /** Latest threads (globally or for one board) for RSS feeds. */
+  const rssItems = (boardSlug?: string) =>
+    Effect.gen(function* () {
+      const board = boardSlug ? yield* findBoard(boardSlug) : null;
+      const rows = yield* all<{
+        id: string;
+        title: string;
+        author: string;
+        board_name: string;
+        excerpt: string;
+        created_at: string;
+      }>(
+        `SELECT t.id, t.title, COALESCE(u.name, t.author) AS author, b.name AS board_name,
+           COALESCE(
+             (SELECT SUBSTR(p.body, 1, 400) FROM posts p WHERE p.thread_id = t.id ORDER BY p.created_at, p.id LIMIT 1),
+             ''
+           ) AS excerpt,
+           t.created_at
+         FROM threads t
+         JOIN boards b ON b.id = t.board_id
+         LEFT JOIN "user" u ON u.id = t.author_id
+         ${board ? "WHERE t.board_id = ?" : ""}
+         ORDER BY t.created_at DESC, t.id DESC LIMIT 30`,
+        ...(board ? [board.id] : []),
+      );
+      const tags = yield* tagsFor(rows.map((r) => r.id));
+      const items: FeedItem[] = rows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        author: r.author,
+        boardName: r.board_name,
+        tags: tags.get(r.id) ?? [],
+        excerpt: r.excerpt,
+        createdAt: r.created_at,
+      }));
+      return { board, items };
     });
 
   const deleteThread = (actor: Actor, id: string) =>
@@ -1001,7 +1179,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         ban: viewer && (yield* isModerator(viewer)) ? yield* activeBan(user.id) : null,
         threadCount: counts?.threads ?? 0,
         postCount: counts?.posts ?? 0,
-        threads: threads.map(toThread),
+        threads: yield* toThreads(threads),
         posts: posts.map(toPostRef),
       });
     });
@@ -1110,7 +1288,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
 
   const search = (
     query: string,
-    filters: { board?: string; authorId?: string; solved?: boolean } = {},
+    filters: { board?: string; authorId?: string; solved?: boolean; tag?: string } = {},
   ) =>
     Effect.gen(function* () {
       const match = toFtsQuery(query);
@@ -1127,6 +1305,13 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       }
       if (filters.solved !== undefined) {
         where.push(filters.solved ? "t.solved_post_id IS NOT NULL" : "t.solved_post_id IS NULL");
+      }
+      const cleanTag = filters.tag?.trim().toLowerCase();
+      if (cleanTag) {
+        where.push(
+          "EXISTS (SELECT 1 FROM thread_tags tt WHERE tt.thread_id = t.id AND tt.tag = ?)",
+        );
+        params.push(cleanTag);
       }
       const rows = yield* all<PostRefRow>(
         `SELECT p.id AS post_id, t.id AS thread_id, t.title AS thread_title, b.slug AS board_slug,
@@ -1444,6 +1629,9 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     listBoards,
     getBoard,
     createBoard,
+    listFeed,
+    listTags,
+    rssItems,
     findThread,
     getThread,
     createThread,

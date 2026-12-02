@@ -6,7 +6,9 @@ import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
 import { extname } from "node:path";
 import * as Effect from "effect/Effect";
+import { renderRss } from "../../api/src/feed.ts";
 import { type Actor, makeRepo, type Repo } from "../../api/src/repo.ts";
+import { parseGitHubUrl } from "../../api/src/unfurl.ts";
 import { makeTestDb } from "../../api/test/sqlite-d1.ts";
 
 const PORT = Number(process.env["PORT"] ?? 4321);
@@ -44,6 +46,7 @@ const seed = async () => {
     repo.createThread(alice!, "help", {
       title: "How do I deploy to Cloudflare?",
       body: "I ran `pnpm deploy` but get an auth error.",
+      tags: ["cloudflare", "deploy"],
     }),
   );
   const answer = await run(
@@ -77,7 +80,13 @@ const routes: [string, RegExp, Handler][] = [
   [
     "GET",
     /^\/api\/config$/,
-    () => Effect.succeed({ turnstileSiteKey: null, vapidPublicKey: null, emailEnabled: true }),
+    () =>
+      Effect.succeed({
+        turnstileSiteKey: null,
+        vapidPublicKey: null,
+        emailEnabled: true,
+        githubAuth: true,
+      }),
   ],
   ["GET", /^\/api\/boards$/, () => repo.listBoards()],
   ["PUT", /^\/api\/boards$/, (_m, b, me) => repo.reorderBoards(me!, b["slugs"])],
@@ -85,7 +94,13 @@ const routes: [string, RegExp, Handler][] = [
   [
     "GET",
     /^\/api\/boards\/([^/]+)$/,
-    (m, _b, me, u) => repo.getBoard(m[1]!, me, u.searchParams.get("cursor") ?? undefined),
+    (m, _b, me, u) =>
+      repo.getBoard(
+        m[1]!,
+        me,
+        u.searchParams.get("cursor") ?? undefined,
+        u.searchParams.get("tag") ?? undefined,
+      ),
   ],
   ["PATCH", /^\/api\/boards\/([^/]+)$/, (m, b, me) => repo.updateBoard(me!, m[1]!, b)],
   ["DELETE", /^\/api\/boards\/([^/]+)$/, (m, _b, me) => repo.deleteBoard(me!, m[1]!)],
@@ -94,6 +109,17 @@ const routes: [string, RegExp, Handler][] = [
     /^\/api\/boards\/([^/]+)\/threads$/,
     (m, b, me) => repo.createThread(me!, m[1]!, b as never),
   ],
+  [
+    "GET",
+    /^\/api\/feed$/,
+    (_m, _b, me, u) =>
+      repo.listFeed(me, {
+        filter: (u.searchParams.get("filter") as "active" | "unsolved" | "following") ?? undefined,
+        tag: u.searchParams.get("tag") ?? undefined,
+        cursor: u.searchParams.get("cursor") ?? undefined,
+      }),
+  ],
+  ["GET", /^\/api\/tags$/, () => repo.listTags()],
   [
     "GET",
     /^\/api\/threads\/([^/]+)$/,
@@ -160,6 +186,7 @@ const routes: [string, RegExp, Handler][] = [
         board: u.searchParams.get("board") ?? undefined,
         authorId: u.searchParams.get("author") ?? undefined,
         solved: u.searchParams.has("solved") ? u.searchParams.get("solved") === "true" : undefined,
+        tag: u.searchParams.get("tag") ?? undefined,
       }),
   ],
 ];
@@ -241,6 +268,48 @@ createServer(async (req, res) => {
     if (!file) return json(404, {});
     res.writeHead(200, { "content-type": file.type });
     return res.end(file.body);
+  }
+  if (url.pathname === "/feed.xml" || /^\/b\/([^/]+)\/feed\.xml$/.test(url.pathname)) {
+    const slug = /^\/b\/([^/]+)\/feed\.xml$/.exec(url.pathname)?.[1];
+    const result = await Effect.runPromise(
+      repo.rssItems(slug).pipe(Effect.orElseSucceed(() => null)),
+    );
+    if (!result) {
+      res.writeHead(404);
+      return res.end("Not found");
+    }
+    res.writeHead(200, { "content-type": "application/rss+xml; charset=utf-8" });
+    return res.end(
+      renderRss({
+        title: result.board ? `${result.board.name} · Community` : "Community",
+        description: result.board?.description || "Latest threads",
+        siteUrl: `http://localhost:${PORT}`,
+        feedUrl: url.href,
+        linkUrl: result.board
+          ? `http://localhost:${PORT}/b/${result.board.slug}`
+          : `http://localhost:${PORT}`,
+        items: result.items,
+      }),
+    );
+  }
+  if (url.pathname === "/api/unfurl" && req.method === "GET") {
+    const parsed = parseGitHubUrl(url.searchParams.get("url") ?? "");
+    if (!parsed) return json(404, { message: "No preview available." });
+    return json(200, {
+      kind: parsed.kind,
+      url: parsed.canonical,
+      owner: parsed.owner,
+      repo: parsed.repo,
+      title:
+        parsed.kind === "repo"
+          ? `${parsed.owner}/${parsed.repo}`
+          : `${parsed.repo} #${parsed.number}`,
+      description: "A community forum built with Effect and Angular.",
+      language: parsed.kind === "repo" ? "TypeScript" : null,
+      stars: parsed.kind === "repo" ? 42 : null,
+      state: parsed.kind === "repo" ? null : "open",
+      number: parsed.kind === "repo" ? null : parsed.number,
+    });
   }
   if (url.pathname.startsWith("/api/")) {
     const raw = (await readBody(req)).toString();

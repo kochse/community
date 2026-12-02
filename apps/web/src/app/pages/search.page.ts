@@ -40,6 +40,18 @@ const highlight = (excerpt: string) =>
           <option [value]="b.slug" [selected]="b.slug === board()">{{ b.name }}</option>
         }
       </select>
+      @if (tags.value()?.length) {
+        <select
+          [value]="tag() ?? ''"
+          (change)="setFilter({ tag: $any($event.target).value || null })"
+          [attr.aria-label]="t('search.allTags')"
+        >
+          <option value="">{{ t("search.allTags") }}</option>
+          @for (tg of tags.value() ?? []; track tg.tag) {
+            <option [value]="tg.tag" [selected]="tg.tag === tag()">#{{ tg.tag }}</option>
+          }
+        </select>
+      }
       <label class="check">
         <input
           type="checkbox"
@@ -111,14 +123,17 @@ export class SearchPage {
   readonly author = input<string>();
   readonly authorName = input<string>();
   readonly solved = input<string>();
+  readonly tag = input<string>();
 
   protected readonly boards = this.#api.boards();
+  protected readonly tags = this.#api.tags();
   protected readonly results = this.#api.search(
     computed(() => ({
       q: this.q(),
       board: this.board(),
       author: this.author(),
       solved: this.solved() === "true",
+      tag: this.tag(),
     })),
   );
   protected readonly items = computed(() =>

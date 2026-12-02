@@ -5,6 +5,7 @@ export interface Board {
   slug: string;
   name: string;
   description: string;
+  template: string;
   createdAt: string;
   threadCount: number;
 }
@@ -26,6 +27,38 @@ export interface Thread {
   lastReadAt: string | null;
   /** Whether the signed-in viewer gets notified about new posts. */
   subscribed: boolean;
+  tags: string[];
+}
+
+export type FeedFilter = "active" | "unsolved" | "following";
+
+export interface FeedThread {
+  thread: Thread;
+  boardSlug: string;
+  boardName: string;
+}
+
+export interface FeedPage {
+  items: FeedThread[];
+  nextCursor: string | null;
+}
+
+export interface TagCount {
+  tag: string;
+  count: number;
+}
+
+export interface GitHubPreview {
+  kind: "repo" | "issue" | "pull";
+  url: string;
+  owner: string;
+  repo: string;
+  title: string;
+  description: string;
+  language: string | null;
+  stars: number | null;
+  state: string | null;
+  number: number | null;
 }
 
 export interface Reaction {
@@ -84,6 +117,7 @@ export interface ClientConfig {
   turnstileSiteKey: string | null;
   vapidPublicKey: string | null;
   emailEnabled: boolean;
+  githubAuth: boolean;
 }
 
 export interface Stats {

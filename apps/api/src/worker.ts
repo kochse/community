@@ -13,10 +13,12 @@ import * as Redacted from "effect/Redacted";
 import { type Auth, makeAuth } from "./auth.ts";
 import { Database } from "./database.ts";
 import { ClientConfig, CommunityApi, Forbidden, TooManyRequests } from "./domain.ts";
+import { renderRss } from "./feed.ts";
 import { type LiveEvent, ThreadRoom } from "./live.ts";
 import { renderDigest, sendMail } from "./mail.ts";
 import { type Actor, type D1Like, makeRepo, type NotifyEvent, requireActor } from "./repo.ts";
 import { verifyTurnstile } from "./turnstile.ts";
+import { unfurlGitHub } from "./unfurl.ts";
 import { sendPush, type VapidKeys } from "./webpush.ts";
 import { Avatars, Uploads } from "./storage.ts";
 
@@ -99,6 +101,8 @@ export default class Api extends Cloudflare.Worker<Api>()(
     );
     // Optional integrations: each is off unless its settings are present.
     const siteUrl = (yield* optional("SITE_URL")).replace(/\/$/, "") || "https://community.cagx.de";
+    const githubClientId = yield* optional("GITHUB_CLIENT_ID");
+    const githubClientSecret = yield* optional("GITHUB_CLIENT_SECRET");
     const turnstileSiteKey = yield* optional("TURNSTILE_SITE_KEY");
     const turnstileSecret = yield* optional("TURNSTILE_SECRET_KEY");
     const vapidPublicKey = yield* optional("VAPID_PUBLIC_KEY");
@@ -125,6 +129,8 @@ export default class Api extends Cloudflare.Worker<Api>()(
             secret: Redacted.value(authSecret),
             googleClientId,
             googleClientSecret: Redacted.value(googleClientSecret),
+            githubClientId: githubClientId || undefined,
+            githubClientSecret: githubClientSecret || undefined,
           })),
       ),
     );
@@ -230,7 +236,12 @@ export default class Api extends Cloudflare.Worker<Api>()(
         .handle("get", ({ params, query, request }) =>
           Effect.gen(function* () {
             const repo = yield* getRepo;
-            return yield* repo.getBoard(params.slug, yield* viewer(request), query.cursor);
+            return yield* repo.getBoard(
+              params.slug,
+              yield* viewer(request),
+              query.cursor,
+              query.tag,
+            );
           }),
         )
         .handle("create", ({ payload, request }) =>
@@ -261,6 +272,17 @@ export default class Api extends Cloudflare.Worker<Api>()(
 
     const threads = HttpApiBuilder.group(CommunityApi, "threads", (h) =>
       h
+        .handle("feed", ({ query, request }) =>
+          Effect.gen(function* () {
+            const repo = yield* getRepo;
+            return yield* repo.listFeed(yield* viewer(request), {
+              filter: query.filter,
+              tag: query.tag,
+              cursor: query.cursor,
+            });
+          }),
+        )
+        .handle("tags", () => getRepo.pipe(Effect.flatMap((repo) => repo.listTags())))
         .handle("get", ({ params, query, request }) =>
           Effect.gen(function* () {
             const repo = yield* getRepo;
@@ -474,6 +496,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
               turnstileSiteKey: turnstileSecret && turnstileSiteKey ? turnstileSiteKey : null,
               vapidPublicKey: vapid?.publicKey ?? null,
               emailEnabled: mail !== null,
+              githubAuth: Boolean(githubClientId && githubClientSecret),
             }),
           ),
         )
@@ -555,6 +578,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
               board: query.board || undefined,
               authorId: query.author || undefined,
               solved: query.solved === undefined ? undefined : query.solved === "true",
+              tag: query.tag || undefined,
             }),
           ),
         ),
@@ -676,10 +700,56 @@ export default class Api extends Cloudflare.Worker<Api>()(
         return yield* rooms.getByName(threadId).fetch(request);
       });
 
+    /** Serves an RSS 2.0 XML feed for the whole community or a single board. */
+    const serveRss = (boardSlug?: string) =>
+      Effect.gen(function* () {
+        const repo = yield* getRepo;
+        const result = yield* repo
+          .rssItems(boardSlug)
+          .pipe(Effect.catchTag("NotFound", () => Effect.succeed(null)));
+        if (!result) return HttpServerResponse.fromWeb(new Response("Not found", { status: 404 }));
+        const xml = renderRss({
+          title: result.board ? `${result.board.name} · Community` : "Community",
+          description: result.board
+            ? result.board.description || result.board.name
+            : "Latest threads",
+          siteUrl,
+          linkUrl: result.board ? `${siteUrl}/b/${result.board.slug}` : siteUrl,
+          feedUrl: result.board
+            ? `${siteUrl}/b/${result.board.slug}/feed.xml`
+            : `${siteUrl}/feed.xml`,
+          items: result.items,
+        });
+        return HttpServerResponse.fromWeb(
+          new Response(xml, {
+            headers: {
+              "content-type": "application/rss+xml; charset=utf-8",
+              "cache-control": "public, max-age=300",
+            },
+          }),
+        );
+      });
+
+    /** `GET /api/unfurl?url=...` — lightweight preview for public GitHub repo/issue/PR URLs. */
+    const serveUnfurl = (rawUrl: string | null) =>
+      Effect.gen(function* () {
+        if (!rawUrl) return json(400, { message: "Missing url." });
+        const preview = yield* Effect.promise(() =>
+          unfurlGitHub(rawUrl, timedFetch).catch(() => null),
+        );
+        if (!preview) return json(404, { message: "No preview available." });
+        return HttpServerResponse.fromWeb(
+          Response.json(preview, { headers: { "cache-control": "public, max-age=300" } }),
+        );
+      });
+
+    const BOARD_FEED_PATH = /^\/api\/boards\/([^/]+)\/feed\.xml$/;
+
     return {
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
-        const { pathname } = new URL(request.url, "http://localhost");
+        const url = new URL(request.url, "http://localhost");
+        const { pathname } = url;
         if (pathname === "/api/auth" || pathname.startsWith("/api/auth/")) {
           const betterAuth = yield* getAuth;
           const webRequest = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
@@ -699,6 +769,16 @@ export default class Api extends Cloudflare.Worker<Api>()(
         }
         if (pathname.startsWith(UPLOAD_PREFIX) && request.method === "GET") {
           return yield* serveImage(uploads.raw, pathname.slice(UPLOAD_PREFIX.length));
+        }
+        if (pathname === "/api/feed.xml" && request.method === "GET") {
+          return yield* serveRss();
+        }
+        const boardFeedMatch = BOARD_FEED_PATH.exec(pathname);
+        if (boardFeedMatch && request.method === "GET") {
+          return yield* serveRss(decodeURIComponent(boardFeedMatch[1]!));
+        }
+        if (pathname === "/api/unfurl" && request.method === "GET") {
+          return yield* serveUnfurl(url.searchParams.get("url"));
         }
         const liveMatch = LIVE_PATH.exec(pathname);
         if (liveMatch && request.method === "GET") {

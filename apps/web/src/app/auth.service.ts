@@ -66,6 +66,16 @@ export class Auth {
     if (res.url) location.href = res.url;
   }
 
+  async signInWithGithub() {
+    const res = await firstValueFrom(
+      this.#http.post<{ url?: string }>("/api/auth/sign-in/social", {
+        provider: "github",
+        callbackURL: location.href,
+      }),
+    );
+    if (res.url) location.href = res.url;
+  }
+
   /** After the account was deleted server-side: forget the session. */
   forgetSession() {
     this.#session.reload();

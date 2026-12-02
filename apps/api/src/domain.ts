@@ -8,6 +8,9 @@ const Title = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)
 const Body = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(10_000));
 const Reason = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500));
 const Slug = Schema.String.pipe(Schema.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,39}$/)));
+const Tag = Schema.String.pipe(Schema.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,29}$/)));
+const Tags = Schema.Array(Tag).check(Schema.isMaxLength(5));
+const Template = Schema.String.check(Schema.isMaxLength(4_000));
 
 /** Reactions a post can get. */
 export const REACTION_EMOJI = ["👍", "❤️", "🎉", "😄", "🤔", "👀"] as const;
@@ -21,6 +24,7 @@ export class Board extends Schema.Class<Board>("Board")({
   slug: Schema.String,
   name: Schema.String,
   description: Schema.String,
+  template: Schema.String,
   createdAt: Schema.String,
   threadCount: Schema.Number,
 }) {}
@@ -42,6 +46,25 @@ export class Thread extends Schema.Class<Thread>("Thread")({
   lastReadAt: Schema.NullOr(Schema.String),
   /** Whether the signed-in viewer gets notified about new posts. */
   subscribed: Schema.Boolean,
+  /** Normalized lowercase tags on this thread. */
+  tags: Schema.Array(Schema.String),
+}) {}
+
+/** A thread in the cross-board home feed, with its board context. */
+export class FeedThread extends Schema.Class<FeedThread>("FeedThread")({
+  thread: Thread,
+  boardSlug: Schema.String,
+  boardName: Schema.String,
+}) {}
+
+export class FeedPage extends Schema.Class<FeedPage>("FeedPage")({
+  items: Schema.Array(FeedThread),
+  nextCursor: Schema.NullOr(Schema.String),
+}) {}
+
+export class TagCount extends Schema.Class<TagCount>("TagCount")({
+  tag: Schema.String,
+  count: Schema.Number,
 }) {}
 
 export class Reaction extends Schema.Class<Reaction>("Reaction")({
@@ -116,6 +139,7 @@ export class ClientConfig extends Schema.Class<ClientConfig>("ClientConfig")({
   turnstileSiteKey: Schema.NullOr(Schema.String),
   vapidPublicKey: Schema.NullOr(Schema.String),
   emailEnabled: Schema.Boolean,
+  githubAuth: Schema.Boolean,
 }) {}
 
 export class DayCount extends Schema.Class<DayCount>("DayCount")({
@@ -219,14 +243,22 @@ export class BoardsGroup extends HttpApiGroup.make("boards")
   .add(
     HttpApiEndpoint.get("get", "/api/boards/:slug", {
       params: Schema.Struct({ slug: Schema.String }),
-      query: Page,
+      query: Schema.Struct({
+        cursor: Schema.optional(Schema.String),
+        tag: Schema.optional(Schema.String),
+      }),
       success: BoardWithThreads,
       error: [NotFound, BadRequest],
     }),
   )
   .add(
     HttpApiEndpoint.post("create", "/api/boards", {
-      payload: Schema.Struct({ slug: Slug, name: Name, description: Schema.String }),
+      payload: Schema.Struct({
+        slug: Slug,
+        name: Name,
+        description: Schema.String,
+        template: Schema.optional(Template),
+      }),
       success: Board,
       error: [Conflict, Unauthorized, Forbidden],
     }),
@@ -237,6 +269,7 @@ export class BoardsGroup extends HttpApiGroup.make("boards")
       payload: Schema.Struct({
         name: Schema.optional(Name),
         description: Schema.optional(Schema.String),
+        template: Schema.optional(Template),
       }),
       success: Board,
       error: [NotFound, Unauthorized, Forbidden],
@@ -258,6 +291,18 @@ export class BoardsGroup extends HttpApiGroup.make("boards")
 
 export class ThreadsGroup extends HttpApiGroup.make("threads")
   .add(
+    HttpApiEndpoint.get("feed", "/api/feed", {
+      query: Schema.Struct({
+        filter: Schema.optional(Schema.Literals(["active", "unsolved", "following"])),
+        tag: Schema.optional(Schema.String),
+        cursor: Schema.optional(Schema.String),
+      }),
+      success: FeedPage,
+      error: [BadRequest, Unauthorized],
+    }),
+  )
+  .add(HttpApiEndpoint.get("tags", "/api/tags", { success: Schema.Array(TagCount) }))
+  .add(
     HttpApiEndpoint.get("get", "/api/threads/:id", {
       params: IdParam,
       query: Page,
@@ -271,6 +316,7 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
       payload: Schema.Struct({
         title: Title,
         body: Body,
+        tags: Schema.optional(Tags),
         turnstileToken: Schema.optional(Schema.String),
       }),
       success: Thread,
@@ -280,7 +326,7 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
   .add(
     HttpApiEndpoint.patch("update", "/api/threads/:id", {
       params: IdParam,
-      payload: Schema.Struct({ title: Title }),
+      payload: Schema.Struct({ title: Title, tags: Schema.optional(Tags) }),
       success: Thread,
       error: [NotFound, Unauthorized, Forbidden],
     }),
@@ -488,6 +534,7 @@ export class SearchGroup extends HttpApiGroup.make("search").add(
       board: Schema.optional(Schema.String),
       author: Schema.optional(Schema.String),
       solved: Schema.optional(Schema.Literals(["true", "false"])),
+      tag: Schema.optional(Schema.String),
     }),
     success: Schema.Array(PostRef),
   }),

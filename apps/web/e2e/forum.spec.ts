@@ -190,3 +190,84 @@ test("the reaction picker closes on outside click, Escape and after choosing", a
   await expect(picker).not.toHaveAttribute("open");
   await expect(post.locator(".reactions > .reaction")).toHaveText(["👍 1"]);
 });
+
+test("code highlighting, copy button, GitHub preview card, tags and permalink", async ({
+  page,
+}) => {
+  await login(page, "bob", "/b/general");
+  await page.getByLabel("Title").fill("TypeScript + GitHub showcase");
+  await page.getByLabel("Tags (comma-separated, up to 5)").fill("typescript, effect");
+  await page
+    .locator("app-composer textarea")
+    .fill("```ts\nconst answer: number = 42;\n```\n\nhttps://github.com/kochse/community\n");
+  await page.getByRole("button", { name: "Post thread" }).click();
+
+  await expect(page.locator(".thread-tags")).toContainText("#typescript");
+  await expect(page.locator(".thread-tags")).toContainText("#effect");
+  await expect(page.locator(".code-block .code-lang")).toHaveText("ts");
+  await expect(page.locator(".code-block code.hljs .hljs-keyword")).toHaveText("const");
+  await page.locator(".code-block .code-copy").click();
+  await expect(page.locator(".code-block .code-copy")).toHaveText("Copied!");
+
+  await expect(page.locator(".gh-card")).toContainText("kochse/community");
+  await expect(page.locator(".gh-card")).toContainText("TypeScript");
+
+  await page.locator(".post .permalink").first().click();
+  await expect(page.locator(".post .permalink").first()).toHaveText("Copied!");
+  await expect(page).toHaveURL(/#p-/);
+});
+
+test("home feed tabs, tag filter, RSS feed, command palette and theme switcher", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  // GitHub login button is shown when enabled in /api/config.
+  await expect(page.getByRole("button", { name: "Sign in with GitHub" })).toBeVisible();
+
+  // Switch to Active and Unsolved feed tabs.
+  await page.getByRole("tab", { name: "Active" }).click();
+  await expect(page.locator("app-thread-row").first()).toBeVisible();
+  await page.getByRole("tab", { name: "Unsolved" }).click();
+  await expect(page.locator(".list")).not.toContainText("How do I deploy to Cloudflare?");
+
+  // Filter by tag.
+  await page.locator(".tag-bar button", { hasText: "#cloudflare" }).click();
+  await expect(page.locator(".chip")).toContainText("Tag: #cloudflare");
+
+  // RSS feed returns valid XML.
+  const rss = await request.get("/feed.xml");
+  expect(rss.status()).toBe(200);
+  expect(rss.headers()["content-type"]).toContain("application/rss+xml");
+  expect(await rss.text()).toContain('<rss version="2.0"');
+
+  // Command palette opens with Ctrl+K and jumps to a board.
+  await page.keyboard.press("Control+k");
+  await expect(page.locator(".palette")).toBeVisible();
+  await page.locator(".palette-input").fill("help");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/\/b\/help$/);
+
+  // Manual theme switcher updates data-theme on <html>.
+  await page.getByLabel("Theme").selectOption("dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+});
+
+test("admins can set a board thread template that pre-fills new threads", async ({ page }) => {
+  await login(page, "admin", "/");
+  await page.getByRole("button", { name: "Manage boards" }).click();
+  await page
+    .locator(".list li")
+    .filter({ hasText: "Help" })
+    .getByRole("button", { name: "Edit" })
+    .click();
+  await page
+    .locator(".board-edit")
+    .getByLabel("Thread template (optional)")
+    .fill("## Problem\n\n## Steps");
+  await page.getByRole("button", { name: "Save" }).click();
+
+  await page.goto("/b/help");
+  await expect(page.locator("app-composer textarea")).toHaveValue("## Problem\n\n## Steps");
+});
