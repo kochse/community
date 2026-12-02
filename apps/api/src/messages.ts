@@ -43,6 +43,8 @@ const en = {
   imageTooBig: (p: { mb: number }) => `Image must be ${p.mb} MB or smaller.`,
   emptyUpload: "Empty upload.",
   websocketExpected: "Expected a WebSocket upgrade.",
+  onboardingRequired: "Please confirm the house rules first (Welcome page).",
+  messageNotFound: "Message not found.",
 };
 
 type Key = keyof typeof en;
@@ -89,6 +91,8 @@ const de: { [K in Key]: Entry<K> } = {
   imageTooBig: (p) => `Das Bild darf höchstens ${p.mb} MB groß sein.`,
   emptyUpload: "Leerer Upload.",
   websocketExpected: "WebSocket-Upgrade erwartet.",
+  onboardingRequired: "Bitte bestätige zuerst die Hausregeln (Willkommensseite).",
+  messageNotFound: "Nachricht nicht gefunden.",
 };
 
 const dictionaries: Record<Lang, { [K in Key]: Entry<K> }> = { en, de };

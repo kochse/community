@@ -297,7 +297,7 @@ describe("reports", () => {
     const reports = await run(repo.listReports(admin));
     assert.equal(reports.length, 1);
     assert.equal(reports[0]!.reporterName, "Bob");
-    assert.equal(reports[0]!.post.threadTitle, "Hi");
+    assert.equal(reports[0]!.post?.threadTitle, "Hi");
 
     await run(repo.resolveReport(admin, reports[0]!.id));
     assert.equal((await run(repo.listReports(admin))).length, 0);
@@ -760,5 +760,124 @@ describe("private messages", () => {
       ["m0", "m1", "m2", "m3", "m4", "m5"],
     );
     assert.equal(older.nextCursor, null);
+  });
+});
+
+describe("reported private messages", () => {
+  test("members report the other's message; moderators see only it and may delete it", async () => {
+    const page = await run(repo.startConversation(alice, "bob", "hello"));
+    const rude = await run(repo.sendMessage(bob, page.conversation.id, "rude words"));
+    await run(repo.sendMessage(alice, page.conversation.id, "private stuff"));
+
+    assert.equal(await failure(repo.reportMessage(alice, page.messages[0]!.id, "own")), "NotFound");
+    assert.equal(await failure(repo.reportMessage(admin, rude.id, "outsider")), "NotFound");
+    await run(repo.reportMessage(alice, rude.id, "harassment"));
+
+    const reports = await run(repo.listReports(admin));
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0]!.kind, "message");
+    assert.equal(reports[0]!.message?.body, "rude words");
+    assert.equal(reports[0]!.message?.author, "Bob");
+    assert.ok(!JSON.stringify(reports).includes("private stuff"), "no other messages leak");
+
+    // Moderators can't delete unreported messages, only reported ones.
+    assert.equal(await failure(repo.deleteMessage(admin, page.messages[0]!.id)), "Forbidden");
+    assert.equal(await run(repo.deleteMessage(admin, rude.id)), page.conversation.id);
+    const after = await run(repo.getConversation(alice, page.conversation.id));
+    assert.deepEqual(
+      after.messages.map((x) => x.body),
+      ["hello", "private stuff"],
+    );
+    assert.equal((await run(repo.listModLog(admin)))[0]!.action, "message.delete");
+    // Deleting the message removed its report too.
+    assert.equal((await run(repo.listReports(admin))).length, 0);
+  });
+
+  test("resolving works for message reports", async () => {
+    const page = await run(repo.startConversation(alice, "bob", "hi"));
+    const reply = await run(repo.sendMessage(bob, page.conversation.id, "spam"));
+    await run(repo.reportMessage(alice, reply.id, "spam"));
+    const [report] = await run(repo.listReports(admin));
+    await run(repo.resolveReport(admin, report!.id));
+    assert.equal((await run(repo.listReports(admin))).length, 0);
+  });
+});
+
+describe("bookmarks and board read state", () => {
+  test("bookmarks are per user", async () => {
+    const thread = await run(repo.createThread(alice, "general", { title: "Keep", body: "b" }));
+    assert.equal((await run(repo.setBookmark(bob, thread.id, true))).bookmarked, true);
+    assert.deepEqual(
+      (await run(repo.listBookmarks(bob))).map((t) => t.title),
+      ["Keep"],
+    );
+    assert.deepEqual(await run(repo.listBookmarks(alice)), []);
+    assert.equal((await run(repo.getThread(thread.id, alice))).thread.bookmarked, false);
+    await run(repo.setBookmark(bob, thread.id, false));
+    assert.deepEqual(await run(repo.listBookmarks(bob)), []);
+  });
+
+  test("marking a board read clears its unread threads and notifications", async () => {
+    const thread = await run(repo.createThread(alice, "general", { title: "One", body: "b" }));
+    await run(repo.createThread(alice, "general", { title: "Two", body: "@Bob hi" }));
+    await run(repo.createPost(alice, thread.id, "more"));
+    const unread = (await run(repo.getBoard("general", bob))).threads.filter(
+      (t) => t.lastReadAt === null || t.lastPostAt > t.lastReadAt,
+    );
+    assert.equal(unread.length, 2);
+    assert.equal((await run(repo.me(bob))).unreadNotifications, 1);
+    await run(repo.markBoardRead(bob, "general"));
+    const board = await run(repo.getBoard("general", bob));
+    assert.ok(board.threads.every((t) => t.lastReadAt === t.lastPostAt));
+    assert.equal((await run(repo.me(bob))).unreadNotifications, 0);
+  });
+});
+
+describe("reputation and badges", () => {
+  test("come from posts, accepted answers and reactions by others", async () => {
+    const q = await run(repo.createThread(alice, "help", { title: "Q", body: "?" }));
+    const answer = await run(repo.createPost(bob, q.id, "A"));
+    await run(repo.solveThread(alice, q.id, answer.id));
+    await run(repo.toggleReaction(alice, answer.id, "👍"));
+    await run(repo.toggleReaction(bob, answer.id, "🎉")); // own reaction doesn't count
+
+    const profile = await run(repo.getUser("bob", null));
+    assert.equal(profile.acceptedAnswers, 1);
+    assert.equal(profile.reactionsReceived, 1);
+    assert.equal(profile.reputation, 15 + 2 + 1);
+    assert.deepEqual(profile.badges, ["first-post", "helper"]);
+
+    // Solving your own question earns nothing.
+    const own = await run(repo.createThread(alice, "help", { title: "Mine", body: "?" }));
+    const mine = await run(repo.createPost(alice, own.id, "never mind"));
+    await run(repo.solveThread(alice, own.id, mine.id));
+    assert.equal((await run(repo.getUser("alice", null))).acceptedAnswers, 0);
+
+    const view = await run(repo.getThread(q.id, null));
+    assert.equal(view.posts[1]!.authorReputation, 18);
+  });
+});
+
+describe("onboarding", () => {
+  test("new members confirm the rules before writing", async () => {
+    const newbie = db.addUser("newbie", "", "new@example.com", { onboarded: false });
+    assert.equal((await run(repo.me(newbie))).onboarded, false);
+    assert.equal(
+      await failure(repo.createThread(newbie, "general", { title: "Hi", body: "b" })),
+      "Forbidden",
+    );
+    assert.equal(
+      await failure(repo.onboard(newbie, { name: "Nina", handle: "alicesmith" })),
+      "Conflict",
+    );
+    assert.equal((await run(repo.getUser("newbie", null))).user.name, "", "nothing saved");
+    const me = await run(repo.onboard(newbie, { name: "Nina", handle: "nina", emailDigest: true }));
+    assert.equal(me.onboarded, true);
+    assert.equal(me.name, "Nina");
+    assert.equal(me.handle, "nina");
+    assert.equal(me.emailDigest, true);
+    await run(
+      repo.createThread({ ...newbie, name: "Nina" }, "general", { title: "Hi", body: "b" }),
+    );
   });
 });

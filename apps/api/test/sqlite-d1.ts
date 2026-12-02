@@ -41,13 +41,24 @@ export const makeTestDb = () => {
     },
   };
 
-  const addUser = (id: string, name: string, email = `${id}@example.com`) => {
+  /** Adds a user; `onboarded: false` leaves them before the welcome step. */
+  const addUser = (
+    id: string,
+    name: string,
+    email = `${id}@example.com`,
+    { onboarded = true } = {},
+  ) => {
     sqlite
       .prepare(
         `INSERT INTO "user" (id, name, email, emailVerified, image, createdAt, updatedAt)
          VALUES (?, ?, ?, 1, NULL, ?, ?)`,
       )
       .run(id, name, email, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+    if (onboarded) {
+      sqlite
+        .prepare(`INSERT INTO user_settings (user_id, onboarded_at) VALUES (?, ?)`)
+        .run(id, "2026-01-01T00:00:00.000Z");
+    }
     return { id, name, email, image: null };
   };
 

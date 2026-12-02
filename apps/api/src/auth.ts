@@ -1,5 +1,6 @@
 import { betterAuth } from "better-auth";
 import type { BetterAuthOptions } from "better-auth";
+import { magicLink } from "better-auth/plugins";
 
 export interface AuthConfig {
   db: NonNullable<BetterAuthOptions["database"]>;
@@ -8,6 +9,8 @@ export interface AuthConfig {
   googleClientSecret: string;
   githubClientId?: string;
   githubClientSecret?: string;
+  /** When set, members can also sign in with a link sent by email. */
+  sendMagicLink?: (email: string, url: string) => Promise<void>;
 }
 
 /**
@@ -28,6 +31,14 @@ export const makeAuth = (config: AuthConfig) =>
     // The resolved base URL's origin is always trusted; these cover local dev.
     trustedOrigins: ["http://localhost:*", "http://127.0.0.1:*"],
     advanced: { trustedProxyHeaders: true },
+    plugins: config.sendMagicLink
+      ? [
+          magicLink({
+            expiresIn: 15 * 60,
+            sendMagicLink: ({ email, url }) => config.sendMagicLink!(email, url),
+          }),
+        ]
+      : [],
     socialProviders: {
       google: {
         clientId: config.googleClientId,

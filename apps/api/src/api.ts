@@ -10,6 +10,7 @@ import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as OpenApi from "effect/http-api/OpenApi";
 import { type ClientConfig, CommunityApi, Forbidden, TooManyRequests } from "./domain.ts";
 import type { LiveEvent } from "./live.ts";
 import { type Lang, langFrom, type Messages, messages } from "./messages.ts";
@@ -45,6 +46,14 @@ export interface ApiDeps<R> {
   deliverPush: (messages: readonly PushMessage[]) => Effect.Effect<void, never, R>;
   /** Removes a deleted account's stored files. */
   deleteUserFiles: (userId: string, includeUploads: boolean) => Effect.Effect<void, never, R>;
+  /** Announces a new thread in a chat channel, when configured. Best effort. */
+  announce?: (thread: {
+    id: string;
+    title: string;
+    board: string;
+    author: string;
+    tags: readonly string[];
+  }) => Effect.Effect<void, never, R>;
   config: ClientConfig;
 }
 
@@ -62,6 +71,27 @@ export const apiPlatform = Layer.mergeAll(
     fileWebResponse: () => Effect.die("HttpPlatform.fileWebResponse not supported"),
   }),
 );
+
+/** The API's OpenAPI 3.1 description, served at /api/openapi.json (docs at /api/docs). */
+export const openApiSpec = () => {
+  const spec = OpenApi.fromApi(CommunityApi);
+  return { ...spec, info: { ...spec.info, title: "Community API", version: "1" } };
+};
+
+/** A small page that renders the spec with Scalar's API reference. */
+export const apiDocsHtml = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Community API</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <script id="api-reference" data-url="/api/openapi.json"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  </body>
+</html>
+`;
 
 const headersOf = (request: HttpServerRequest.HttpServerRequest) => new Headers(request.headers);
 const langOf = (request: HttpServerRequest.HttpServerRequest) =>
@@ -163,6 +193,12 @@ export const makeApiLayer = <R>(deps: ApiDeps<R>) => {
           const { repo, user } = yield* signedIn(request);
           return yield* repo.reorderBoards(user, payload.slugs);
         }),
+      )
+      .handle("markRead", ({ params, request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          yield* repo.markBoardRead(user, params.slug);
+        }),
       ),
   );
 
@@ -197,6 +233,15 @@ export const makeApiLayer = <R>(deps: ApiDeps<R>) => {
           yield* human(ctx, payload.turnstileToken, request);
           const thread = yield* ctx.repo.createThread(ctx.user, params.slug, payload);
           yield* n.push;
+          if (deps.announce) {
+            yield* deps.announce({
+              id: thread.id,
+              title: thread.title,
+              board: params.slug,
+              author: ctx.user.name,
+              tags: thread.tags,
+            });
+          }
           return thread;
         }),
       )
@@ -251,6 +296,12 @@ export const makeApiLayer = <R>(deps: ApiDeps<R>) => {
           const thread = yield* repo.solveThread(user, params.id, payload.postId);
           yield* deps.broadcast(thread.id, { type: "thread" });
           return thread;
+        }),
+      )
+      .handle("bookmark", ({ params, payload, request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          return yield* repo.setBookmark(user, params.id, payload.bookmarked);
         }),
       ),
   );
@@ -361,6 +412,18 @@ export const makeApiLayer = <R>(deps: ApiDeps<R>) => {
         Effect.gen(function* () {
           const { repo, user } = yield* signedIn(request);
           yield* repo.setBlocked(user, params.id, payload.blocked);
+        }),
+      )
+      .handle("bookmarks", ({ request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          return yield* repo.listBookmarks(user);
+        }),
+      )
+      .handle("onboard", ({ payload, request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          return yield* repo.onboard(user, payload);
         }),
       ),
   );
@@ -510,6 +573,20 @@ export const makeApiLayer = <R>(deps: ApiDeps<R>) => {
           const message = yield* repo.sendMessage(user, params.id, payload.body);
           yield* deliverMessage(pending, message.id, payload.body);
           return message;
+        }),
+      )
+      .handle("report", ({ params, payload, request }) =>
+        Effect.gen(function* () {
+          const { repo, user, m } = yield* signedIn(request);
+          yield* write(user, m);
+          yield* repo.reportMessage(user, params.id, payload.reason);
+        }),
+      )
+      .handle("delete", ({ params, request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          const conversationId = yield* repo.deleteMessage(user, params.id);
+          yield* deps.broadcast(`dm:${conversationId}`, { type: "message", messageId: params.id });
         }),
       ),
   );

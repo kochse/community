@@ -19,6 +19,7 @@ let fetchApi: (
 let broadcasts: [string, unknown][];
 let pushes: PushMessage[];
 let deletedFiles: [string, boolean][];
+let announced: { title: string; board: string; author: string; tags: readonly string[] }[];
 let writesAllowed: boolean;
 let users: Record<string, Actor>;
 
@@ -28,10 +29,12 @@ beforeEach(() => {
     admin: db.addUser("admin", "Ada Admin", "admin@example.com"),
     alice: db.addUser("alice", "Alice Smith"),
     bob: db.addUser("bob", "Bob"),
+    newbie: db.addUser("newbie", "Nina", "nina@example.com", { onboarded: false }),
   };
   broadcasts = [];
   pushes = [];
   deletedFiles = [];
+  announced = [];
   writesAllowed = true;
   const deps: ApiDeps<never> = {
     repo: (lang, hooks) =>
@@ -45,11 +48,13 @@ beforeEach(() => {
     broadcast: (room, event) => Effect.sync(() => void broadcasts.push([room, event])),
     deliverPush: (messages) => Effect.sync(() => void pushes.push(...messages)),
     deleteUserFiles: (userId, all) => Effect.sync(() => void deletedFiles.push([userId, all])),
+    announce: (thread) => Effect.sync(() => void announced.push(thread)),
     config: new ClientConfig({
       turnstileSiteKey: null,
       vapidPublicKey: "KEY",
       emailEnabled: false,
       githubAuth: false,
+      magicLinkAuth: false,
     }),
   };
   const { handler } = HttpRouter.toWebHandler(
@@ -215,6 +220,40 @@ describe("side effects", () => {
       vapidPublicKey: "KEY",
       emailEnabled: false,
       githubAuth: false,
+      magicLinkAuth: false,
     });
+  });
+});
+
+describe("announcements", () => {
+  test("new threads are announced, replies are not", async () => {
+    const thread = await json(
+      await post(
+        "/api/boards/help/threads",
+        { title: "Stuck", body: "help", tags: ["deploy"] },
+        "alice",
+      ),
+    );
+    await post(`/api/threads/${thread.id}/posts`, { body: "same here" }, "bob");
+    assert.deepEqual(
+      announced.map(({ title, board, author, tags }) => ({ title, board, author, tags })),
+      [{ title: "Stuck", board: "help", author: "Alice Smith", tags: ["deploy"] }],
+    );
+  });
+
+  test("members who haven't confirmed the rules can't post until they do", async () => {
+    const res = await post("/api/boards/help/threads", { title: "x", body: "y" }, "newbie");
+    assert.equal(res.status, 403);
+    assert.match((await json(res)).message, /house rules/);
+    const me = await json(
+      await post("/api/me/onboarding", { acceptRules: true, handle: "nina" }, "newbie"),
+    );
+    assert.equal(me.onboarded, true);
+    assert.equal(
+      (await post("/api/boards/help/threads", { title: "x", body: "y" }, "newbie")).status,
+      200,
+    );
+    const refused = await post("/api/me/onboarding", { acceptRules: false }, "newbie");
+    assert.equal(refused.status, 400, "the rules must be accepted");
   });
 });

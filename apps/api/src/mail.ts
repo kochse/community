@@ -45,6 +45,24 @@ export function renderDigest(name: string, items: readonly DigestItem[], siteUrl
   return { subject, text, html };
 }
 
+/** The email with a magic sign-in link (English and German, as we don't know the reader's). */
+export function signInMail(to: string, url: string) {
+  const subject = "Your sign-in link · Dein Anmeldelink";
+  const text = [
+    "Sign in to the community with this link (valid for 15 minutes):",
+    "Melde dich mit diesem Link an (15 Minuten gültig):",
+    "",
+    url,
+    "",
+    "If you didn't ask for it, ignore this email. · Falls du ihn nicht angefordert hast, ignoriere diese E-Mail.",
+  ].join("\n");
+  const html = `<p>Sign in to the community with this link (valid for 15 minutes):<br>
+Melde dich mit diesem Link an (15 Minuten gültig):</p>
+<p><a href="${escapeHtml(url)}">${escapeHtml(url)}</a></p>
+<p style="color:#667085;font-size:13px">If you didn't ask for it, ignore this email. · Falls du ihn nicht angefordert hast, ignoriere diese E-Mail.</p>`;
+  return { to, subject, text, html };
+}
+
 export async function sendMail(
   config: MailConfig,
   message: { to: string; subject: string; text: string; html: string },

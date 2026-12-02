@@ -27,6 +27,7 @@ import {
   PublicUser,
   Reaction,
   Report,
+  ReportedMessage,
   Revision,
   type Role,
   Stats,
@@ -76,6 +77,23 @@ export const handleBase = (name: string) => {
   return base.length >= 3 ? base : `user${base}`.slice(0, 26).padEnd(4, "_");
 };
 export const HANDLE = /^[A-Za-z0-9_]{3,30}$/;
+
+/** Reputation: an accepted answer counts most, then reactions others gave, then posting. */
+export const reputation = (s: { posts: number; accepted: number; reactions: number }) =>
+  s.accepted * 15 + s.reactions * 2 + s.posts;
+
+/** Badges, in display order, with what earns them. */
+export const BADGES: {
+  id: string;
+  earned: (s: { posts: number; accepted: number; reactions: number; days: number }) => boolean;
+}[] = [
+  { id: "first-post", earned: (s) => s.posts >= 1 },
+  { id: "helper", earned: (s) => s.accepted >= 1 },
+  { id: "expert", earned: (s) => s.accepted >= 10 },
+  { id: "popular", earned: (s) => s.reactions >= 25 },
+  { id: "regular", earned: (s) => s.posts >= 50 },
+  { id: "veteran", earned: (s) => s.days >= 365 },
+];
 export const TAG = /^[a-z0-9][a-z0-9-]{0,23}$/;
 const MENTION = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{2,40})/gu;
 export const extractMentions = (body: string): string[] => {
@@ -132,6 +150,7 @@ interface ThreadRow {
   subscribed: number;
   tags: string | null;
   has_poll: number;
+  bookmarked: number;
 }
 interface PostRow {
   id: string;
@@ -193,6 +212,7 @@ const toThread = (r: ThreadRow) =>
     subscribed: r.subscribed === 1,
     tags: r.tags ? r.tags.split(",").toSorted() : [],
     hasPoll: r.has_poll === 1,
+    bookmarked: r.bookmarked === 1,
   });
 const toPostRef = (r: PostRefRow) =>
   new PostRef({
@@ -220,7 +240,8 @@ const THREAD_SELECT = `SELECT t.id, t.board_id, t.title, t.author_id, COALESCE(u
   u.image AS author_image, t.created_at, t.last_post_at, t.post_count, t.pinned, t.locked,
   t.solved_post_id, r.last_read_at, s.user_id IS NOT NULL AS subscribed,
   (SELECT group_concat(g.tag, ',') FROM thread_tags g WHERE g.thread_id = t.id) AS tags,
-  EXISTS (SELECT 1 FROM polls pl WHERE pl.thread_id = t.id) AS has_poll
+  EXISTS (SELECT 1 FROM polls pl WHERE pl.thread_id = t.id) AS has_poll,
+  EXISTS (SELECT 1 FROM bookmarks bm WHERE bm.thread_id = t.id AND bm.user_id = v.id) AS bookmarked
   FROM threads t
   CROSS JOIN (SELECT ? AS id) v
   LEFT JOIN "user" u ON u.id = t.author_id
@@ -380,6 +401,13 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   /** Banned users can read but not write. */
   const ensureCanWrite = (actor: Actor) =>
     Effect.gen(function* () {
+      const settings = yield* first<{ onboarded_at: string | null }>(
+        `SELECT onboarded_at FROM user_settings WHERE user_id = ?`,
+        actor.id,
+      );
+      if (!settings?.onboarded_at) {
+        return yield* Effect.fail(new Forbidden({ message: m("onboardingRequired") }));
+      }
       const ban = yield* activeBan(actor.id);
       if (ban) {
         return yield* Effect.fail(
@@ -769,28 +797,49 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       return byPost;
     });
 
+  /** Posts, accepted answers and reactions received (not counting one's own), per user. */
+  const activityOf = (userIds: readonly string[]) =>
+    Effect.gen(function* () {
+      const result = new Map<string, { posts: number; accepted: number; reactions: number }>();
+      const ids = [...new Set(userIds)];
+      if (!ids.length) return result;
+      const rows = yield* all<{ id: string; posts: number; accepted: number; reactions: number }>(
+        `SELECT u.id,
+           (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id) AS posts,
+           (SELECT COUNT(*) FROM threads t JOIN posts p ON p.id = t.solved_post_id
+              WHERE p.author_id = u.id AND (t.author_id IS NULL OR t.author_id != u.id)) AS accepted,
+           (SELECT COUNT(*) FROM reactions r JOIN posts p ON p.id = r.post_id
+              WHERE p.author_id = u.id AND r.user_id != u.id) AS reactions
+         FROM "user" u WHERE u.id IN (${ids.map(() => "?").join(", ")})`,
+        ...ids,
+      );
+      for (const r of rows) result.set(r.id, r);
+      return result;
+    });
+
   const toPosts = (rows: readonly PostRow[], viewer: Actor | null) =>
-    reactionsFor(
-      rows.map((r) => r.id),
-      viewer,
-    ).pipe(
-      Effect.map((reactions) =>
-        rows.map(
-          (r) =>
-            new Post({
-              id: r.id,
-              threadId: r.thread_id,
-              authorId: r.author_id,
-              author: r.author,
-              authorImage: r.author_image,
-              body: r.body,
-              createdAt: r.created_at,
-              editedAt: r.edited_at,
-              reactions: reactions.get(r.id) ?? [],
-            }),
-        ),
-      ),
-    );
+    Effect.gen(function* () {
+      const reactions = yield* reactionsFor(
+        rows.map((r) => r.id),
+        viewer,
+      );
+      const activity = yield* activityOf(rows.flatMap((r) => (r.author_id ? [r.author_id] : [])));
+      return rows.map((r) => {
+        const stats = r.author_id ? activity.get(r.author_id) : undefined;
+        return new Post({
+          id: r.id,
+          threadId: r.thread_id,
+          authorId: r.author_id,
+          author: r.author,
+          authorImage: r.author_image,
+          body: r.body,
+          createdAt: r.created_at,
+          editedAt: r.edited_at,
+          reactions: reactions.get(r.id) ?? [],
+          authorReputation: stats ? reputation(stats) : null,
+        });
+      });
+    });
 
   const findPostRow = (id: string) =>
     first<PostRow>(`${POST_SELECT} WHERE p.id = ?`, id).pipe(
@@ -1346,7 +1395,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const listReports = (actor: Actor) =>
     Effect.gen(function* () {
       yield* requireModerator(actor);
-      const rows = yield* all<
+      const posts = yield* all<
         PostRefRow & {
           id: string;
           reason: string;
@@ -1359,31 +1408,81 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
          FROM reports r
          JOIN "user" ru ON ru.id = r.reporter_id
          JOIN (${postRefSelect("SUBSTR(p.body, 1, 300)")}) ref ON ref.post_id = r.post_id
-         WHERE r.resolved_at IS NULL
-         ORDER BY r.created_at`,
+         WHERE r.resolved_at IS NULL`,
       );
-      return rows.map(
-        (r) =>
-          new Report({
-            id: r.id,
-            reason: r.reason,
-            createdAt: r.reported_at,
-            reporterId: r.reporter_id,
-            reporterName: r.reporter_name,
-            post: toPostRef(r),
-          }),
+      const messageReports = yield* all<{
+        id: string;
+        reason: string;
+        reported_at: string;
+        reporter_id: string;
+        reporter_name: string;
+        message_id: string;
+        author_id: string | null;
+        author: string | null;
+        body: string;
+        created_at: string;
+      }>(
+        `SELECT r.id, r.reason, r.created_at AS reported_at, r.reporter_id, ru.name AS reporter_name,
+           x.id AS message_id, x.author_id, au.name AS author, x.body, x.created_at
+         FROM message_reports r
+         JOIN "user" ru ON ru.id = r.reporter_id
+         JOIN messages x ON x.id = r.message_id
+         LEFT JOIN "user" au ON au.id = x.author_id
+         WHERE r.resolved_at IS NULL`,
       );
+      return [
+        ...posts.map(
+          (r) =>
+            new Report({
+              id: r.id,
+              kind: "post",
+              reason: r.reason,
+              createdAt: r.reported_at,
+              reporterId: r.reporter_id,
+              reporterName: r.reporter_name,
+              post: toPostRef(r),
+              message: null,
+            }),
+        ),
+        ...messageReports.map(
+          (r) =>
+            new Report({
+              id: r.id,
+              kind: "message",
+              reason: r.reason,
+              createdAt: r.reported_at,
+              reporterId: r.reporter_id,
+              reporterName: r.reporter_name,
+              post: null,
+              message: new ReportedMessage({
+                messageId: r.message_id,
+                authorId: r.author_id,
+                author: r.author ?? DELETED_USER,
+                body: r.body,
+                createdAt: r.created_at,
+              }),
+            }),
+        ),
+      ].toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
     });
 
   const resolveReport = (actor: Actor, id: string) =>
     Effect.gen(function* () {
       yield* requireModerator(actor);
-      const changed = yield* run(
-        `UPDATE reports SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at IS NULL`,
-        now(),
-        actor.id,
-        id,
-      );
+      const at = now();
+      const changed =
+        (yield* run(
+          `UPDATE reports SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at IS NULL`,
+          at,
+          actor.id,
+          id,
+        )) ||
+        (yield* run(
+          `UPDATE message_reports SET resolved_at = ?, resolved_by = ? WHERE id = ? AND resolved_at IS NULL`,
+          at,
+          actor.id,
+          id,
+        ));
       if (changed === 0) {
         return yield* Effect.fail(new NotFound({ message: m("noOpenReport") }));
       }
@@ -1399,8 +1498,8 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         `SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL`,
         actor.id,
       );
-      const settings = yield* first<{ email_digest: number }>(
-        `SELECT email_digest FROM user_settings WHERE user_id = ?`,
+      const settings = yield* first<{ email_digest: number; onboarded_at: string | null }>(
+        `SELECT email_digest, onboarded_at FROM user_settings WHERE user_id = ?`,
         actor.id,
       );
       return new Me({
@@ -1415,6 +1514,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         emailDigest: settings?.email_digest === 1,
         handle: yield* handleOfUser(actor.id),
         unreadMessages: yield* unreadConversations(actor),
+        onboarded: !!settings?.onboarded_at,
       });
     });
 
@@ -1460,6 +1560,12 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         `${postRefSelect("SUBSTR(p.body, 1, 200)")} WHERE p.author_id = ? ORDER BY p.created_at DESC LIMIT 20`,
         id,
       );
+      const stats = (yield* activityOf([user.id])).get(user.id) ?? {
+        posts: 0,
+        accepted: 0,
+        reactions: 0,
+      };
+      const days = (Date.parse(now()) - Date.parse(toIso(user.createdAt))) / 86_400_000;
       return new UserProfile({
         user: toPublicUser(user),
         ban: viewer && (yield* isModerator(viewer)) ? yield* activeBan(user.id) : null,
@@ -1472,6 +1578,10 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
           : false,
         threadCount: counts?.threads ?? 0,
         postCount: counts?.posts ?? 0,
+        acceptedAnswers: stats.accepted,
+        reactionsReceived: stats.reactions,
+        reputation: reputation(stats),
+        badges: BADGES.filter((b) => b.earned({ ...stats, days })).map((b) => b.id),
         threads: threads.map(toThread),
         posts: posts.map(toPostRef),
       });
@@ -1857,6 +1967,10 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
           `SELECT blocked_id, created_at FROM user_blocks WHERE user_id = ?`,
           actor.id,
         ),
+        bookmarks: yield* all(
+          `SELECT thread_id, created_at FROM bookmarks WHERE user_id = ?`,
+          actor.id,
+        ),
         pushSubscriptions: yield* all(
           `SELECT created_at FROM push_subscriptions WHERE user_id = ?`,
           actor.id,
@@ -2126,6 +2240,125 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       return yield* getConversation(actor, id);
     });
 
+  /** Lets a conversation member report a message the other person wrote. */
+  const reportMessage = (actor: Actor, messageId: string, reason: string) =>
+    Effect.gen(function* () {
+      yield* ensureCanWrite(actor);
+      const message = yield* first<{ conversation_id: string; author_id: string | null }>(
+        `SELECT conversation_id, author_id FROM messages WHERE id = ?`,
+        messageId,
+      );
+      if (
+        !message ||
+        message.author_id === actor.id ||
+        !(yield* isMember(actor, message.conversation_id))
+      ) {
+        return yield* Effect.fail(new NotFound({ message: m("messageNotFound") }));
+      }
+      yield* run(
+        `INSERT INTO message_reports (id, message_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?, ?)`,
+        newId(),
+        messageId,
+        actor.id,
+        reason,
+        now(),
+      );
+    });
+
+  /** Deletes a message: its author, or a moderator handling a report. Returns its conversation. */
+  const deleteMessage = (actor: Actor, messageId: string) =>
+    Effect.gen(function* () {
+      const message = yield* first<{
+        conversation_id: string;
+        author_id: string | null;
+        body: string;
+      }>(`SELECT conversation_id, author_id, body FROM messages WHERE id = ?`, messageId);
+      if (!message) return yield* Effect.fail(new NotFound({ message: m("messageNotFound") }));
+      const own = message.author_id === actor.id;
+      if (!own) {
+        // Moderators may only delete messages someone reported, never read the rest.
+        const reported = yield* first(
+          `SELECT 1 FROM message_reports WHERE message_id = ?`,
+          messageId,
+        );
+        if (!reported || !(yield* isModerator(actor))) {
+          return yield* Effect.fail(new Forbidden({ message: m("onlyMods") }));
+        }
+      }
+      yield* run(`DELETE FROM messages WHERE id = ?`, messageId);
+      if (!own) yield* logMod(actor, "message.delete", "message", messageId, message.body);
+      return message.conversation_id;
+    });
+
+  // --- Bookmarks, read state, onboarding ---
+
+  const setBookmark = (actor: Actor, threadId: string, bookmarked: boolean) =>
+    Effect.gen(function* () {
+      yield* findThread(threadId);
+      if (bookmarked) {
+        yield* run(
+          `INSERT OR IGNORE INTO bookmarks (user_id, thread_id, created_at) VALUES (?, ?, ?)`,
+          actor.id,
+          threadId,
+          now(),
+        );
+      } else {
+        yield* run(`DELETE FROM bookmarks WHERE user_id = ? AND thread_id = ?`, actor.id, threadId);
+      }
+      return yield* findThread(threadId, actor);
+    });
+
+  const listBookmarks = (actor: Actor) =>
+    all<ThreadRow>(
+      `${THREAD_SELECT} JOIN bookmarks b ON b.thread_id = t.id AND b.user_id = v.id
+       ORDER BY b.created_at DESC LIMIT 100`,
+      actor.id,
+    ).pipe(Effect.map((rows) => rows.map(toThread)));
+
+  /** Marks every thread in a board read, with their notifications. */
+  const markBoardRead = (actor: Actor, slug: string) =>
+    Effect.gen(function* () {
+      const board = yield* findBoard(slug);
+      yield* batch([
+        stmt(
+          `INSERT INTO thread_reads (user_id, thread_id, last_read_at)
+           SELECT ?, id, last_post_at FROM threads WHERE board_id = ? AND true
+           ON CONFLICT (user_id, thread_id) DO UPDATE SET last_read_at = excluded.last_read_at`,
+          actor.id,
+          board.id,
+        ),
+        stmt(
+          `UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL
+           AND thread_id IN (SELECT id FROM threads WHERE board_id = ?)`,
+          now(),
+          actor.id,
+          board.id,
+        ),
+      ]);
+    });
+
+  /** The welcome step: accept the rules, optionally pick a name, handle and digest. */
+  const onboard = (
+    actor: Actor,
+    input: { name?: string; handle?: string; emailDigest?: boolean },
+  ) =>
+    Effect.gen(function* () {
+      // Handle first: it is the part that can be refused.
+      yield* updateSettings(actor, { handle: input.handle, emailDigest: input.emailDigest });
+      const name = input.name?.trim();
+      if (name && name !== actor.name) {
+        yield* run(`UPDATE "user" SET name = ?, updatedAt = ? WHERE id = ?`, name, now(), actor.id);
+      }
+      const updated = { ...actor, name: name || actor.name };
+      yield* run(
+        `INSERT INTO user_settings (user_id, onboarded_at) VALUES (?, ?)
+         ON CONFLICT (user_id) DO UPDATE SET onboarded_at = excluded.onboarded_at`,
+        actor.id,
+        now(),
+      );
+      return yield* me(updated);
+    });
+
   // --- Moderation log ---
 
   const listModLog = (actor: Actor) =>
@@ -2262,6 +2495,12 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     listFeed,
     listTags,
     rssItems,
+    reportMessage,
+    deleteMessage,
+    setBookmark,
+    listBookmarks,
+    markBoardRead,
+    onboard,
   };
 };
 

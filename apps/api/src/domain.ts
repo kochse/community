@@ -46,6 +46,8 @@ export class Thread extends Schema.Class<Thread>("Thread")({
   subscribed: Schema.Boolean,
   tags: Schema.Array(Schema.String),
   hasPoll: Schema.Boolean,
+  /** Whether the signed-in viewer bookmarked this thread. */
+  bookmarked: Schema.Boolean,
 }) {}
 
 /** A thread in the cross-board home feed, with its board context. */
@@ -117,6 +119,8 @@ export class Post extends Schema.Class<Post>("Post")({
   createdAt: Schema.String,
   editedAt: Schema.NullOr(Schema.String),
   reactions: Schema.Array(Reaction),
+  /** The author's reputation; `null` for deleted accounts. */
+  authorReputation: Schema.NullOr(Schema.Number),
 }) {}
 
 export class BoardWithThreads extends Schema.Class<BoardWithThreads>("BoardWithThreads")({
@@ -170,6 +174,8 @@ export class Me extends Schema.Class<Me>("Me")({
   emailDigest: Schema.Boolean,
   handle: Schema.String,
   unreadMessages: Schema.Number,
+  /** Whether the member has confirmed the house rules. */
+  onboarded: Schema.Boolean,
 }) {}
 
 /** Public settings the SPA needs; optional integrations are `null` when not configured. */
@@ -178,6 +184,8 @@ export class ClientConfig extends Schema.Class<ClientConfig>("ClientConfig")({
   vapidPublicKey: Schema.NullOr(Schema.String),
   emailEnabled: Schema.Boolean,
   githubAuth: Schema.Boolean,
+  /** Sign-in links by email (needs email sending). */
+  magicLinkAuth: Schema.Boolean,
 }) {}
 
 export class DayCount extends Schema.Class<DayCount>("DayCount")({
@@ -213,6 +221,11 @@ export class UserProfile extends Schema.Class<UserProfile>("UserProfile")({
   blocked: Schema.Boolean,
   threadCount: Schema.Number,
   postCount: Schema.Number,
+  acceptedAnswers: Schema.Number,
+  reactionsReceived: Schema.Number,
+  reputation: Schema.Number,
+  /** Earned badges, by id (see `BADGES` in repo.ts). */
+  badges: Schema.Array(Schema.String),
   threads: Schema.Array(Thread),
   posts: Schema.Array(PostRef),
 }) {}
@@ -230,13 +243,24 @@ export class Notification extends Schema.Class<Notification>("Notification")({
   readAt: Schema.NullOr(Schema.String),
 }) {}
 
+/** A reported private message, as moderators see it (just that message). */
+export class ReportedMessage extends Schema.Class<ReportedMessage>("ReportedMessage")({
+  messageId: Schema.String,
+  authorId: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  body: Schema.String,
+  createdAt: Schema.String,
+}) {}
+
 export class Report extends Schema.Class<Report>("Report")({
   id: Schema.String,
+  kind: Schema.Literals(["post", "message"]),
   reason: Schema.String,
   createdAt: Schema.String,
   reporterId: Schema.String,
   reporterName: Schema.String,
-  post: PostRef,
+  post: Schema.NullOr(PostRef),
+  message: Schema.NullOr(ReportedMessage),
 }) {}
 
 export class Message extends Schema.Class<Message>("Message")({
@@ -354,6 +378,12 @@ export class BoardsGroup extends HttpApiGroup.make("boards")
       success: Schema.Array(Board),
       error: [BadRequest, Unauthorized, Forbidden],
     }),
+  )
+  .add(
+    HttpApiEndpoint.post("markRead", "/api/boards/:slug/read", {
+      params: Schema.Struct({ slug: Schema.String }),
+      error: [NotFound, Unauthorized],
+    }),
   ) {}
 
 export class ThreadsGroup extends HttpApiGroup.make("threads")
@@ -429,6 +459,14 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
     HttpApiEndpoint.put("subscribe", "/api/threads/:id/subscription", {
       params: IdParam,
       payload: Schema.Struct({ subscribed: Schema.Boolean }),
+      success: Thread,
+      error: [NotFound, Unauthorized],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.put("bookmark", "/api/threads/:id/bookmark", {
+      params: IdParam,
+      payload: Schema.Struct({ bookmarked: Schema.Boolean }),
       success: Thread,
       error: [NotFound, Unauthorized],
     }),
@@ -563,6 +601,24 @@ export class UsersGroup extends HttpApiGroup.make("users")
     }),
   )
   .add(
+    HttpApiEndpoint.get("bookmarks", "/api/bookmarks", {
+      success: Schema.Array(Thread),
+      error: Unauthorized,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("onboard", "/api/me/onboarding", {
+      payload: Schema.Struct({
+        acceptRules: Schema.Literal(true),
+        name: Schema.optional(Name),
+        handle: Schema.optional(Schema.String),
+        emailDigest: Schema.optional(Schema.Boolean),
+      }),
+      success: Me,
+      error: [Unauthorized, BadRequest, Conflict],
+    }),
+  )
+  .add(
     HttpApiEndpoint.put("block", "/api/users/:id/block", {
       params: IdParam,
       payload: Schema.Struct({ blocked: Schema.Boolean }),
@@ -598,6 +654,19 @@ export class MessagesGroup extends HttpApiGroup.make("messages")
       payload: Schema.Struct({ body: Body }),
       success: Message,
       error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("report", "/api/messages/:id/report", {
+      params: IdParam,
+      payload: Schema.Struct({ reason: Reason }),
+      error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("delete", "/api/messages/:id", {
+      params: IdParam,
+      error: [NotFound, Unauthorized, Forbidden],
     }),
   ) {}
 

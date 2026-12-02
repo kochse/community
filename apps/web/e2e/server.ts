@@ -107,6 +107,7 @@ const { handler } = HttpRouter.toWebHandler(
       vapidPublicKey: null,
       emailEnabled: true,
       githubAuth: true,
+      magicLinkAuth: false,
     }),
   }).pipe(Layer.provide([apiPlatform, FileSystem.layerNoop({})])),
   { disableLogger: true },

@@ -1,4 +1,5 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -7,9 +8,11 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Redacted from "effect/Redacted";
 import {
+  apiDocsHtml,
   type ApiDeps,
   apiPlatform,
   makeApiLayer,
+  openApiSpec,
   type PushMessage,
   type RepoHooks,
 } from "./api.ts";
@@ -19,12 +22,13 @@ import { Database } from "./database.ts";
 import { ClientConfig } from "./domain.ts";
 import { renderRss } from "./feed.ts";
 import { ThreadRoom } from "./live.ts";
-import { renderDigest, sendMail } from "./mail.ts";
+import { renderDigest, sendMail, signInMail } from "./mail.ts";
 import { type Lang, langFrom, messages } from "./messages.ts";
 import { type Actor, type D1Like, makeRepo } from "./repo.ts";
 import { Avatars, Backups, Uploads } from "./storage.ts";
 import { verifyTurnstile } from "./turnstile.ts";
 import { unfurlGitHub } from "./unfurl.ts";
+import { announcement, makeAlerter, postToWebhook } from "./webhooks.ts";
 import { sendPush, type VapidKeys } from "./webpush.ts";
 
 const json = (status: number, body: unknown) =>
@@ -70,7 +74,15 @@ const readImage = (webRequest: Request, maxBytes: number) =>
 
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
-  { main: import.meta.url },
+  {
+    main: import.meta.url,
+    // Workers Logs plus Workers Issues, which groups errors and can notify you in the dashboard.
+    observability: {
+      enabled: true,
+      logs: { enabled: true, invocationLogs: true },
+      issues: { enabled: true },
+    },
+  },
   Effect.gen(function* () {
     const db = yield* Cloudflare.D1.QueryDatabase(Database);
     const avatars = yield* Cloudflare.R2.ReadWriteBucket(Avatars);
@@ -79,7 +91,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const rooms = yield* ThreadRoom;
     // Writes (threads, posts, reactions, reports, messages, uploads) per user.
     const writeLimit = yield* Cloudflare.RateLimit("WRITE_LIMIT", {
-      namespaceId: 1001,
+      // Each deploy stage needs its own namespace (a positive integer), or previews and production
+      // share one counter. Production keeps 1001; the preview workflow sets 9<PR number>.
+      namespaceId: yield* Config.String("RATE_LIMIT_NAMESPACE").pipe(Config.withDefault("1001")),
       simple: { limit: 20, period: 60 },
     });
 
@@ -115,6 +129,18 @@ export default class Api extends Cloudflare.Worker<Api>()(
           }
         : null;
     const mail = resendApiKey && mailFrom ? { apiKey: resendApiKey, from: mailFrom } : null;
+    /** Discord/Slack webhooks: errors, and announcements of new threads. */
+    const alert = makeAlerter((yield* optional("ALERT_WEBHOOK_URL")) || null);
+    const announceUrl = yield* optional("ANNOUNCE_WEBHOOK_URL");
+    /** Runs a cron job; failures are logged and alerted instead of vanishing. */
+    const guarded = <R>(name: string, job: Effect.Effect<void, unknown, R>) =>
+      job.pipe(
+        Effect.catchCause((cause) =>
+          Effect.promise(() => alert(`cron ${name} failed`, Cause.pretty(cause))).pipe(
+            Effect.asVoid,
+          ),
+        ),
+      );
 
     let authInstance: Auth | undefined;
     const getAuth = db.raw.pipe(
@@ -127,6 +153,12 @@ export default class Api extends Cloudflare.Worker<Api>()(
             googleClientSecret: Redacted.value(googleClientSecret),
             githubClientId: githubClientId || undefined,
             githubClientSecret: githubClientSecret || undefined,
+            sendMagicLink: mail
+              ? async (email, url) => {
+                  const sent = await sendMail(mail, signInMail(email, url));
+                  if (!sent) throw new Error("Could not send the sign-in email.");
+                }
+              : undefined,
           })),
       ),
     );
@@ -214,6 +246,15 @@ export default class Api extends Cloudflare.Worker<Api>()(
           : null,
       broadcast: (room, event) => rooms.getByName(room).broadcast(event).pipe(Effect.ignore),
       deliverPush,
+      announce: announceUrl
+        ? (thread) =>
+            Effect.promise(() =>
+              postToWebhook(
+                announceUrl,
+                announcement({ ...thread, url: `${siteUrl}/t/${thread.id}` }),
+              ),
+            ).pipe(Effect.asVoid)
+        : undefined,
       deleteUserFiles: (userId, includeUploads) =>
         Effect.gen(function* () {
           yield* deletePrefix(avatars.raw, `${userId}/`);
@@ -224,6 +265,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
         vapidPublicKey: vapid?.publicKey ?? null,
         emailEnabled: mail !== null,
         githubAuth: Boolean(githubClientId && githubClientSecret),
+        magicLinkAuth: mail !== null,
       }),
     };
 
@@ -243,57 +285,66 @@ export default class Api extends Cloudflare.Worker<Api>()(
     // Daily: delete uploaded images no post uses (after a day, so drafts can still use them),
     // and give every user a handle.
     yield* Cloudflare.Workers.cron("17 3 * * *", () =>
-      Effect.gen(function* () {
-        const repo = yield* repoFor("en");
-        yield* repo.ensureHandles();
-        const bucket = yield* uploads.raw;
-        const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
-        for (let round = 0; round < 10; round++) {
-          const keys = yield* repo.orphanedUploads(dayAgo);
-          if (keys.length === 0) break;
-          yield* Effect.promise(() => bucket.delete(keys));
-          yield* repo.forgetUploads(keys);
-        }
-      }),
+      guarded(
+        "cleanup",
+        Effect.gen(function* () {
+          const repo = yield* repoFor("en");
+          yield* repo.ensureHandles();
+          const bucket = yield* uploads.raw;
+          const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+          for (let round = 0; round < 10; round++) {
+            const keys = yield* repo.orphanedUploads(dayAgo);
+            if (keys.length === 0) break;
+            yield* Effect.promise(() => bucket.delete(keys));
+            yield* repo.forgetUploads(keys);
+          }
+        }),
+      ),
     );
 
     // Weekly (Monday morning): email digests of unread notifications, for users who opted in.
     yield* Cloudflare.Workers.cron("41 6 * * MON", () =>
-      Effect.gen(function* () {
-        if (!mail) return;
-        const repo = yield* repoFor("en");
-        for (const { user, items } of yield* repo.pendingDigests()) {
-          const message = renderDigest(user.name, items, siteUrl);
-          const sent = yield* Effect.promise(() =>
-            sendMail(mail, { to: user.email, ...message }).catch(() => false),
-          );
-          if (sent) yield* repo.markDigestSent(user.id);
-        }
-      }),
+      guarded(
+        "digest",
+        Effect.gen(function* () {
+          if (!mail) return;
+          const repo = yield* repoFor("en");
+          for (const { user, items } of yield* repo.pendingDigests()) {
+            const message = renderDigest(user.name, items, siteUrl);
+            const sent = yield* Effect.promise(() =>
+              sendMail(mail, { to: user.email, ...message }).catch(() => false),
+            );
+            if (sent) yield* repo.markDigestSent(user.id);
+          }
+        }),
+      ),
     );
 
     // Weekly (Sunday night): database backup to R2.
     yield* Cloudflare.Workers.cron("23 2 * * SUN", () =>
-      Effect.gen(function* () {
-        const raw = yield* db.raw;
-        const bucket = yield* backups.raw;
-        yield* Effect.promise(() =>
-          backupDatabase(raw as unknown as D1Like, {
-            put: (key, body) => bucket.put(key, body),
-            list: async (prefix) => {
-              const keys: string[] = [];
-              let cursor: string | undefined;
-              do {
-                const page = await bucket.list({ prefix, cursor });
-                keys.push(...page.objects.map((o) => o.key));
-                cursor = page.truncated ? page.cursor : undefined;
-              } while (cursor);
-              return keys;
-            },
-            delete: (keys) => (keys.length ? bucket.delete(keys) : Promise.resolve()),
-          }),
-        );
-      }),
+      guarded(
+        "backup",
+        Effect.gen(function* () {
+          const raw = yield* db.raw;
+          const bucket = yield* backups.raw;
+          yield* Effect.promise(() =>
+            backupDatabase(raw as unknown as D1Like, {
+              put: (key, body) => bucket.put(key, body),
+              list: async (prefix) => {
+                const keys: string[] = [];
+                let cursor: string | undefined;
+                do {
+                  const page = await bucket.list({ prefix, cursor });
+                  keys.push(...page.objects.map((o) => o.key));
+                  cursor = page.truncated ? page.cursor : undefined;
+                } while (cursor);
+                return keys;
+              },
+              delete: (keys) => (keys.length ? bucket.delete(keys) : Promise.resolve()),
+            }),
+          );
+        }),
+      ),
     );
 
     /** `POST /api/profile/avatar` — raw image body; stores it and points the user's image at it. */
@@ -482,7 +533,28 @@ export default class Api extends Cloudflare.Worker<Api>()(
           const dm = CONVERSATION_LIVE.exec(pathname);
           if (dm) return yield* live(request, "dm", decodeURIComponent(dm[1]!));
         }
-        return yield* api;
+        if (pathname === "/api/openapi.json" && request.method === "GET") {
+          return HttpServerResponse.fromWeb(Response.json(openApiSpec()));
+        }
+        if (pathname === "/api/docs" && request.method === "GET") {
+          return HttpServerResponse.fromWeb(
+            new Response(apiDocsHtml, { headers: { "content-type": "text/html; charset=utf-8" } }),
+          );
+        }
+        return yield* api.pipe(
+          Effect.tap((response) =>
+            response.status >= 500
+              ? Effect.promise(() =>
+                  alert(`API ${response.status}`, `${request.method} ${pathname}`),
+                )
+              : Effect.void,
+          ),
+          Effect.tapCause((cause) =>
+            Effect.promise(() =>
+              alert("API error", `${request.method} ${pathname}\n${Cause.pretty(cause)}`),
+            ),
+          ),
+        );
       }),
     };
   }).pipe(
