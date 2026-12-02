@@ -2,7 +2,12 @@ import { Component, effect, inject, signal } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Router, RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
-import { Auth } from "../auth.service";
+import {
+  Auth,
+  type Passkey,
+  isPasskeyAlreadyRegistered,
+  isPasskeyCancelled,
+} from "../auth.service";
 import { I18n } from "../i18n";
 import { Avatar } from "../ui/avatar";
 import { pageTitle } from "../ui/title";
@@ -126,6 +131,67 @@ const base64UrlToBytes = (text: string) => {
         </form>
       </section>
 
+      <section class="card">
+        <h2>{{ t("passkeys.title") }}</h2>
+        <p class="muted">{{ t("passkeys.hint") }}</p>
+        @if (!auth.supportsPasskeys) {
+          <p class="muted">{{ t("passkeys.unsupported") }}</p>
+        } @else {
+          @if (passkeys().length === 0) {
+            <p class="muted">{{ t("passkeys.empty") }}</p>
+          } @else {
+            <ul class="list passkey-list">
+              @for (pk of passkeys(); track pk.id) {
+                <li class="setting">
+                  <span>
+                    <strong>{{ pk.name || t("passkeys.defaultName") }}</strong>
+                    <span class="badge">
+                      {{ pk.backedUp ? t("passkeys.synced") : t("passkeys.device") }}
+                    </span>
+                  </span>
+                  <span class="actions">
+                    <button
+                      type="button"
+                      class="link"
+                      [disabled]="passkeyBusy()"
+                      (click)="renamePasskey(pk)"
+                    >
+                      {{ t("passkeys.rename") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="link danger"
+                      [disabled]="passkeyBusy()"
+                      (click)="deletePasskey(pk)"
+                    >
+                      {{ t("passkeys.delete") }}
+                    </button>
+                  </span>
+                </li>
+              }
+            </ul>
+          }
+          <form class="form" (ngSubmit)="addPasskey()">
+            <label
+              >{{ t("passkeys.name") }}
+              <input
+                name="passkeyName"
+                [(ngModel)]="passkeyName"
+                maxlength="60"
+                [placeholder]="t('passkeys.namePlaceholder')"
+                autocomplete="off"
+              />
+            </label>
+            @if (passkeyError()) {
+              <p class="error" role="alert">{{ passkeyError() }}</p>
+            }
+            <button type="submit" class="secondary" [disabled]="passkeyBusy()">
+              {{ passkeyBusy() ? t("passkeys.adding") : t("passkeys.add") }}
+            </button>
+          </form>
+        }
+      </section>
+
       @if (auth.config()?.emailEnabled || auth.config()?.vapidPublicKey) {
         <section class="card">
           <h2>{{ t("settings.notifications") }}</h2>
@@ -224,16 +290,84 @@ export class ProfilePage {
   protected confirmText = "";
   protected readonly deleteError = signal("");
   protected readonly deleted = signal(false);
+  protected readonly passkeys = signal<Passkey[]>([]);
+  protected readonly passkeyBusy = signal(false);
+  protected readonly passkeyError = signal("");
+  protected passkeyName = "";
+  #loadedPasskeysFor: string | null = null;
 
   constructor() {
     pageTitle(() => this.t("profile.title"));
     effect(() => {
       const user = this.auth.user();
-      if (user) this.name = user.name;
+      if (user) {
+        this.name = user.name;
+        if (this.#loadedPasskeysFor !== user.id && this.auth.supportsPasskeys) {
+          this.#loadedPasskeysFor = user.id;
+          void this.#loadPasskeys();
+        }
+      } else {
+        this.#loadedPasskeysFor = null;
+        this.passkeys.set([]);
+      }
       const handle = this.auth.me()?.handle;
       if (handle) this.handle = handle;
     });
     void this.#checkPush();
+  }
+
+  async #loadPasskeys() {
+    try {
+      this.passkeys.set(await this.auth.listPasskeys());
+    } catch {
+      // Passkey list stays empty if unavailable (e.g. session expired).
+    }
+  }
+
+  protected async addPasskey() {
+    this.passkeyBusy.set(true);
+    this.passkeyError.set("");
+    try {
+      const created = await this.auth.addPasskey(this.passkeyName);
+      this.passkeys.update((list) => [...list, created]);
+      this.passkeyName = "";
+    } catch (err) {
+      if (isPasskeyCancelled(err)) this.passkeyError.set(this.t("passkeys.cancelled"));
+      else if (isPasskeyAlreadyRegistered(err))
+        this.passkeyError.set(this.t("passkeys.alreadyRegistered"));
+      else this.passkeyError.set(errorMessage(err));
+    } finally {
+      this.passkeyBusy.set(false);
+    }
+  }
+
+  protected async renamePasskey(pk: Passkey) {
+    const next = prompt(this.t("passkeys.renamePrompt"), pk.name ?? "")?.trim();
+    if (!next || next === pk.name) return;
+    this.passkeyBusy.set(true);
+    this.passkeyError.set("");
+    try {
+      const updated = await this.auth.renamePasskey(pk.id, next);
+      this.passkeys.update((list) => list.map((p) => (p.id === pk.id ? updated : p)));
+    } catch (err) {
+      this.passkeyError.set(errorMessage(err));
+    } finally {
+      this.passkeyBusy.set(false);
+    }
+  }
+
+  protected async deletePasskey(pk: Passkey) {
+    if (!confirm(this.t("passkeys.confirmDelete"))) return;
+    this.passkeyBusy.set(true);
+    this.passkeyError.set("");
+    try {
+      await this.auth.deletePasskey(pk.id);
+      this.passkeys.update((list) => list.filter((p) => p.id !== pk.id));
+    } catch (err) {
+      this.passkeyError.set(errorMessage(err));
+    } finally {
+      this.passkeyBusy.set(false);
+    }
   }
 
   async #checkPush() {

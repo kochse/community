@@ -1,5 +1,13 @@
 import { HttpClient, httpResource } from "@angular/common/http";
 import { DestroyRef, Injectable, computed, inject } from "@angular/core";
+import {
+  type PublicKeyCredentialCreationOptionsJSON,
+  type PublicKeyCredentialRequestOptionsJSON,
+  WebAuthnError,
+  browserSupportsWebAuthn,
+  startAuthentication,
+  startRegistration,
+} from "@simplewebauthn/browser";
 import { firstValueFrom } from "rxjs";
 import type { ClientConfig, Me } from "./models";
 
@@ -9,6 +17,24 @@ export interface User {
   email: string;
   image?: string | null;
 }
+
+export interface Passkey {
+  id: string;
+  name?: string | null;
+  credentialID: string;
+  deviceType: string;
+  backedUp: boolean;
+  transports?: string | null;
+  createdAt?: string | null;
+  aaguid?: string | null;
+}
+
+export const isPasskeyCancelled = (err: unknown): boolean =>
+  (err instanceof WebAuthnError && err.code === "ERROR_CEREMONY_ABORTED") ||
+  (err instanceof DOMException && err.name === "NotAllowedError");
+
+export const isPasskeyAlreadyRegistered = (err: unknown): boolean =>
+  err instanceof WebAuthnError && err.code === "ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED";
 
 interface Session {
   user: User;
@@ -45,6 +71,8 @@ export class Auth {
   readonly unreadNotifications = computed(() =>
     this.#me.hasValue() ? (this.#me.value()?.unreadNotifications ?? 0) : 0,
   );
+
+  readonly supportsPasskeys = typeof window !== "undefined" && browserSupportsWebAuthn();
 
   constructor() {
     // Keep the notification count fresh.
@@ -84,6 +112,61 @@ export class Auth {
         email,
         callbackURL: new URL(returnTo, location.origin).href,
       }),
+    );
+  }
+
+  /** Signs in using a WebAuthn passkey (Touch ID, YubiKey, password manager). */
+  async signInWithPasskey() {
+    const options = await firstValueFrom(
+      this.#http.get<PublicKeyCredentialRequestOptionsJSON>(
+        "/api/auth/passkey/generate-authenticate-options",
+      ),
+    );
+    const res = await startAuthentication({ optionsJSON: options });
+    const { clientExtensionResults: _ext, ...response } = res;
+    await firstValueFrom(this.#http.post("/api/auth/passkey/verify-authentication", { response }));
+    this.#session.reload();
+  }
+
+  /** Lists all passkeys registered on the signed-in account. */
+  listPasskeys() {
+    return firstValueFrom(this.#http.get<Passkey[]>("/api/auth/passkey/list-user-passkeys"));
+  }
+
+  /** Registers a new passkey on the signed-in account. */
+  async addPasskey(name?: string) {
+    const trimmed = name?.trim() || undefined;
+    const options = await firstValueFrom(
+      this.#http.get<PublicKeyCredentialCreationOptionsJSON>(
+        "/api/auth/passkey/generate-register-options",
+        trimmed ? { params: { name: trimmed } } : {},
+      ),
+    );
+    const res = await startRegistration({ optionsJSON: options });
+    const { clientExtensionResults: _ext, ...response } = res;
+    return firstValueFrom(
+      this.#http.post<Passkey>("/api/auth/passkey/verify-registration", {
+        response,
+        ...(trimmed ? { name: trimmed } : {}),
+      }),
+    );
+  }
+
+  /** Renames one of the signed-in user's passkeys. */
+  async renamePasskey(id: string, name: string) {
+    const res = await firstValueFrom(
+      this.#http.post<{ passkey: Passkey }>("/api/auth/passkey/update-passkey", {
+        id,
+        name: name.trim(),
+      }),
+    );
+    return res.passkey;
+  }
+
+  /** Removes one of the signed-in user's passkeys. */
+  async deletePasskey(id: string) {
+    await firstValueFrom(
+      this.#http.post<{ status: boolean }>("/api/auth/passkey/delete-passkey", { id }),
     );
   }
 

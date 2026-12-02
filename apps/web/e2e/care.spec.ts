@@ -91,3 +91,47 @@ test("the API is described by OpenAPI", async ({ request }) => {
   expect(spec.openapi).toBe("3.1.0");
   expect(Object.keys(spec.paths)).toContain("/api/bookmarks");
 });
+
+test("members can register, rename, sign in with, and remove a passkey", async ({ page }) => {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+
+  await login(page, "alice", "/profile");
+  await expect(page.getByRole("heading", { name: "Passkeys" })).toBeVisible();
+  await expect(page.getByText("No passkeys registered yet.")).toBeVisible();
+
+  // Register a passkey.
+  await page.getByLabel("Passkey name (optional)").fill("MacBook Touch ID");
+  await page.getByRole("button", { name: "Add passkey" }).click();
+  await expect(page.locator(".passkey-list")).toContainText("MacBook Touch ID");
+
+  // Rename the passkey.
+  page.once("dialog", (d) => d.accept("Work MacBook"));
+  await page.locator(".passkey-list").getByRole("button", { name: "Rename" }).click();
+  await expect(page.locator(".passkey-list")).toContainText("Work MacBook");
+
+  // Sign out, then sign back in with the registered passkey.
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expect(page.getByRole("link", { name: "Sign in" }).first()).toBeVisible();
+  await page.goto("/signin");
+  await page.getByRole("button", { name: "Sign in with Passkey" }).click();
+  await expect(page).toHaveURL(/\/$/);
+
+  // Verify the passkey session is active and remove the passkey.
+  await page.goto("/profile");
+  await expect(page.getByRole("heading", { name: "Alice Smith" })).toBeVisible();
+  await expect(page.locator(".passkey-list")).toContainText("Work MacBook");
+  page.once("dialog", (d) => d.accept());
+  await page.locator(".passkey-list").getByRole("button", { name: "Remove" }).click();
+  await expect(page.getByText("No passkeys registered yet.")).toBeVisible();
+});

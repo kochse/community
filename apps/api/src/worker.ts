@@ -142,6 +142,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
         ),
       );
 
+    const passkeyRpId = (yield* optional("PASSKEY_RP_ID")) || new URL(siteUrl).hostname;
     let authInstance: Auth | undefined;
     const getAuth = db.raw.pipe(
       Effect.map(
@@ -153,6 +154,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
             googleClientSecret: Redacted.value(googleClientSecret),
             githubClientId: githubClientId || undefined,
             githubClientSecret: githubClientSecret || undefined,
+            rpID: passkeyRpId,
             sendMagicLink: mail
               ? async (email, url) => {
                   const sent = await sendMail(mail, signInMail(email, url));
