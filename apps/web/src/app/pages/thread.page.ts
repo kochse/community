@@ -76,6 +76,10 @@ function connectLive(
 
 @Component({
   selector: "app-thread-page",
+  host: {
+    "(document:click)": "closePickers($event)",
+    "(document:keydown.escape)": "closePickers()",
+  },
   imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, Composer, Markdown, Turnstile],
   template: `
     @if (loadError()) {
@@ -559,6 +563,14 @@ export class ThreadPage {
 
   protected closePicker(event: Event) {
     (event.target as HTMLElement).closest("details")?.removeAttribute("open");
+  }
+
+  /** Closes open reaction pickers, except the one that was clicked (Escape closes all). */
+  protected closePickers(event?: Event) {
+    const inside = (event?.target as Element | undefined)?.closest?.("details.reaction-picker");
+    for (const picker of document.querySelectorAll("details.reaction-picker[open]")) {
+      if (picker !== inside) picker.removeAttribute("open");
+    }
   }
 
   protected startEdit(post: Post) {

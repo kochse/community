@@ -168,3 +168,25 @@ test("settings: email digest, data export and account deletion", async ({ page }
   await page.getByText("How do I deploy to Cloudflare?").click();
   await expect(page.locator(".post").first()).toContainText("Deleted user");
 });
+
+test("the reaction picker closes on outside click, Escape and after choosing", async ({ page }) => {
+  await login(page, "bob", "/b/showcase");
+  await page.getByText("My side project").click();
+  const post = page.locator(".post").first();
+  const picker = post.locator("details.reaction-picker");
+  const summary = picker.locator("summary");
+
+  await summary.click();
+  await expect(picker).toHaveAttribute("open", "");
+  await page.locator("h1").click();
+  await expect(picker).not.toHaveAttribute("open");
+
+  await summary.click();
+  await page.keyboard.press("Escape");
+  await expect(picker).not.toHaveAttribute("open");
+
+  await summary.click();
+  await post.locator(".picker button").first().click();
+  await expect(picker).not.toHaveAttribute("open");
+  await expect(post.locator(".reactions > .reaction")).toHaveText(["👍 1"]);
+});
