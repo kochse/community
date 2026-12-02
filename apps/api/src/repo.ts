@@ -10,22 +10,31 @@ import {
   DayCount,
   BoardWithThreads,
   Conflict,
+  Conversation,
+  ConversationPage,
   Forbidden,
   Me,
+  Message,
+  ModLogEntry,
   NotFound,
   Notification,
+  Poll,
+  PollOption,
   Post,
   PostRef,
   PublicUser,
   Reaction,
   Report,
+  Revision,
   type Role,
   Stats,
+  TagCount,
   Thread,
   ThreadWithPosts,
   Unauthorized,
   UserProfile,
 } from "./domain.ts";
+import { type Lang, type Messages, messages } from "./messages.ts";
 
 /** The subset of the Cloudflare `D1Database` binding used here. */
 export interface D1Like {
@@ -52,6 +61,19 @@ export const POSTS_PER_PAGE = 50;
 
 /** `@handle` mentions: a user's name with whitespace removed. */
 export const handleOf = (name: string) => name.replace(/\s+/g, "");
+
+/** A handle suggestion from a display name: ASCII letters, digits and `_`, 3–30 long. */
+export const handleBase = (name: string) => {
+  const base = name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ß/g, "ss")
+    .replace(/[^A-Za-z0-9_]/g, "")
+    .slice(0, 26);
+  return base.length >= 3 ? base : `user${base}`.slice(0, 26).padEnd(4, "_");
+};
+export const HANDLE = /^[A-Za-z0-9_]{3,30}$/;
+export const TAG = /^[a-z0-9][a-z0-9-]{0,23}$/;
 const MENTION = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{2,40})/gu;
 export const extractMentions = (body: string): string[] => {
   // Ignore code: fenced blocks and inline spans.
@@ -69,7 +91,7 @@ export const toFtsQuery = (q: string): string | null => {
 
 const encodeCursor = (...parts: string[]) =>
   btoa(parts.join("\n")).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-const decodeCursor = (cursor: string | undefined, parts: number) =>
+const decodeCursor = (cursor: string | undefined, parts: number, invalid = "Invalid cursor.") =>
   Effect.gen(function* () {
     if (cursor === undefined) return null;
     try {
@@ -78,7 +100,7 @@ const decodeCursor = (cursor: string | undefined, parts: number) =>
     } catch {
       // fall through
     }
-    return yield* Effect.fail(new BadRequest({ message: "Invalid cursor." }));
+    return yield* Effect.fail(new BadRequest({ message: invalid }));
   });
 
 interface BoardRow {
@@ -104,6 +126,8 @@ interface ThreadRow {
   solved_post_id: string | null;
   last_read_at: string | null;
   subscribed: number;
+  tags: string | null;
+  has_poll: number;
 }
 interface PostRow {
   id: string;
@@ -134,6 +158,7 @@ interface UserRow {
   image: string | null;
   createdAt: string | number;
   role: string | null;
+  handle: string | null;
 }
 
 const toBoard = (r: BoardRow) =>
@@ -161,6 +186,8 @@ const toThread = (r: ThreadRow) =>
     solvedPostId: r.solved_post_id,
     lastReadAt: r.last_read_at,
     subscribed: r.subscribed === 1,
+    tags: r.tags ? r.tags.split(",").toSorted() : [],
+    hasPoll: r.has_poll === 1,
   });
 const toPostRef = (r: PostRefRow) =>
   new PostRef({
@@ -186,7 +213,9 @@ const BOARD_SELECT = `SELECT b.*, (SELECT COUNT(*) FROM threads t WHERE t.board_
  */
 const THREAD_SELECT = `SELECT t.id, t.board_id, t.title, t.author_id, COALESCE(u.name, t.author) AS author,
   u.image AS author_image, t.created_at, t.last_post_at, t.post_count, t.pinned, t.locked,
-  t.solved_post_id, r.last_read_at, s.user_id IS NOT NULL AS subscribed
+  t.solved_post_id, r.last_read_at, s.user_id IS NOT NULL AS subscribed,
+  (SELECT group_concat(g.tag, ',') FROM thread_tags g WHERE g.thread_id = t.id) AS tags,
+  EXISTS (SELECT 1 FROM polls pl WHERE pl.thread_id = t.id) AS has_poll
   FROM threads t
   CROSS JOIN (SELECT ? AS id) v
   LEFT JOIN "user" u ON u.id = t.author_id
@@ -209,8 +238,32 @@ const postRefSelect = (excerpt: string) => `SELECT p.id AS post_id, t.id AS thre
   JOIN boards b ON b.id = t.board_id
   LEFT JOIN "user" u ON u.id = p.author_id`;
 
-const USER_SELECT = `SELECT u.id, u.name, u.email, u.image, u.createdAt, r.role
-  FROM "user" u LEFT JOIN user_roles r ON r.user_id = u.id`;
+const USER_SELECT = `SELECT u.id, u.name, u.email, u.image, u.createdAt, r.role, h.handle
+  FROM "user" u LEFT JOIN user_roles r ON r.user_id = u.id
+  LEFT JOIN user_handles h ON h.user_id = u.id`;
+
+const toMessage = (r: {
+  id: string;
+  conversation_id: string;
+  author_id: string | null;
+  author: string | null;
+  author_image: string | null;
+  body: string;
+  created_at: string;
+}) =>
+  new Message({
+    id: r.id,
+    conversationId: r.conversation_id,
+    authorId: r.author_id,
+    author: r.author ?? DELETED_USER,
+    authorImage: r.author_image,
+    body: r.body,
+    createdAt: r.created_at,
+  });
+
+const MESSAGE_SELECT = `SELECT x.id, x.conversation_id, x.author_id, u.name AS author,
+    u.image AS author_image, x.body, x.created_at
+  FROM messages x LEFT JOIN "user" u ON u.id = x.author_id`;
 
 /** A notification that was just created, for delivery beyond the app (e.g. web push). */
 export interface NotifyEvent {
@@ -227,8 +280,12 @@ export interface RepoOptions {
   adminEmails: ReadonlySet<string>;
   now?: () => string;
   newId?: () => string;
+  /** Language of error messages. */
+  lang?: Lang;
   /** Called with the notifications each new post created. */
   onNotify?: (events: NotifyEvent[]) => void;
+  /** Called when a private message was sent, with its recipient. */
+  onMessage?: (event: { userId: string; actorName: string; conversationId: string }) => void;
 }
 
 const q = <A>(f: () => Promise<A>) => Effect.promise(f);
@@ -236,6 +293,7 @@ const q = <A>(f: () => Promise<A>) => Effect.promise(f);
 export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const now = options.now ?? (() => new Date().toISOString());
   const newId = options.newId ?? (() => crypto.randomUUID());
+  const m: Messages = messages(options.lang ?? "en");
 
   const all = <T>(sql: string, ...params: unknown[]) =>
     q(() =>
@@ -278,17 +336,22 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const requireModerator = (actor: Actor) =>
     Effect.gen(function* () {
       if (!(yield* isModerator(actor))) {
-        return yield* Effect.fail(new Forbidden({ message: "Only moderators can do that." }));
+        return yield* Effect.fail(new Forbidden({ message: m("onlyMods") }));
       }
     });
 
   /** The author of something, or a moderator. */
-  const requireOwnerOrModerator = (actor: Actor, authorId: string | null, what: string) =>
+  /** Succeeds with `true` when the actor is acting as a moderator (not on their own content). */
+  const requireOwnerOrModerator = (
+    actor: Actor,
+    authorId: string | null,
+    what: "posts" | "threads",
+  ) =>
     Effect.gen(function* () {
-      if (authorId !== null && authorId === actor.id) return;
-      if (yield* isModerator(actor)) return;
+      if (authorId !== null && authorId === actor.id) return false;
+      if (yield* isModerator(actor)) return true;
       return yield* Effect.fail(
-        new Forbidden({ message: `You can only change your own ${what}.` }),
+        new Forbidden({ message: m(what === "posts" ? "ownPosts" : "ownThreads") }),
       );
     });
 
@@ -304,9 +367,10 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     Effect.gen(function* () {
       const ban = yield* activeBan(actor.id);
       if (ban) {
-        const until = ban.until ? ` until ${ban.until.slice(0, 10)}` : "";
         return yield* Effect.fail(
-          new Forbidden({ message: `You are banned${until}: ${ban.reason}` }),
+          new Forbidden({
+            message: m("banned", { until: ban.until?.slice(0, 10) ?? "", reason: ban.reason }),
+          }),
         );
       }
     });
@@ -316,11 +380,65 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       Effect.map((r) => r?.n ?? 0),
     );
 
+  /** Gives every user without a handle one, oldest accounts first. */
+  let handlesChecked = false;
+  const ensureHandles = () =>
+    Effect.gen(function* () {
+      if (handlesChecked) return;
+      handlesChecked = true;
+      const missing = yield* all<{ id: string; name: string }>(
+        `SELECT u.id, u.name FROM "user" u
+         WHERE NOT EXISTS (SELECT 1 FROM user_handles h WHERE h.user_id = u.id)
+         ORDER BY u.createdAt LIMIT 200`,
+      );
+      for (const user of missing) {
+        const base = handleBase(user.name);
+        for (let n = 1; n < 1000; n++) {
+          const candidate = n === 1 ? base : `${base}${n}`;
+          const added = yield* run(
+            `INSERT OR IGNORE INTO user_handles (user_id, handle) VALUES (?, ?)`,
+            user.id,
+            candidate,
+          );
+          if (added > 0) break;
+        }
+      }
+    });
+
+  const logMod = (
+    actor: Actor,
+    action: string,
+    targetType: string,
+    targetId: string,
+    summary = "",
+  ) =>
+    run(
+      `INSERT INTO mod_log (id, actor_id, actor_name, action, target_type, target_id, summary, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      newId(),
+      actor.id,
+      actor.name,
+      action,
+      targetType,
+      targetId,
+      summary.slice(0, 200),
+      now(),
+    ).pipe(Effect.asVoid);
+
+  const normalizeTags = (tags: readonly string[] | undefined) =>
+    Effect.gen(function* () {
+      const clean = [...new Set((tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))];
+      if (clean.length > 5 || !clean.every((t) => TAG.test(t))) {
+        return yield* Effect.fail(new BadRequest({ message: m("invalidTags") }));
+      }
+      return clean;
+    });
+
   const toPublicUser = (r: UserRow) =>
     new PublicUser({
       id: r.id,
       name: r.name,
-      handle: handleOf(r.name),
+      handle: r.handle ?? handleOf(r.name),
       image: r.image,
       role: roleFor(r.email, r.role),
       createdAt: toIso(r.createdAt),
@@ -333,7 +451,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       Effect.flatMap((row) =>
         row
           ? Effect.succeed(toBoard(row))
-          : Effect.fail(new NotFound({ message: `Board "${slug}" not found` })),
+          : Effect.fail(new NotFound({ message: m("boardNotFound", { slug }) })),
       ),
     );
 
@@ -342,37 +460,50 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       Effect.map((rows) => rows.map(toBoard)),
     );
 
-  const getBoard = (slug: string, viewer: Actor | null, cursor?: string) =>
+  const getBoard = (slug: string, viewer: Actor | null, cursor?: string, tag?: string) =>
     Effect.gen(function* () {
       const board = yield* findBoard(slug);
-      const after = yield* decodeCursor(cursor, 2);
+      const after = yield* decodeCursor(cursor, 2, m("invalidCursor"));
       const viewerId = viewer?.id ?? null;
+      const byTag = tag
+        ? ` AND EXISTS (SELECT 1 FROM thread_tags g2 WHERE g2.thread_id = t.id AND g2.tag = ?)`
+        : "";
+      const tagParam = tag ? [tag] : [];
       const pinned = after
         ? []
         : yield* all<ThreadRow>(
-            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 1 ORDER BY t.last_post_at DESC, t.id DESC`,
+            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 1${byTag}
+             ORDER BY t.last_post_at DESC, t.id DESC`,
             viewerId,
             board.id,
+            ...tagParam,
           );
       const rows = after
         ? yield* all<ThreadRow>(
-            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0
+            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0${byTag}
                AND (t.last_post_at < ? OR (t.last_post_at = ? AND t.id < ?))
              ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?`,
             viewerId,
             board.id,
+            ...tagParam,
             after[0],
             after[0],
             after[1],
             THREADS_PER_PAGE + 1,
           )
         : yield* all<ThreadRow>(
-            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0
+            `${THREAD_SELECT} WHERE t.board_id = ? AND t.pinned = 0${byTag}
              ORDER BY t.last_post_at DESC, t.id DESC LIMIT ?`,
             viewerId,
             board.id,
+            ...tagParam,
             THREADS_PER_PAGE + 1,
           );
+      const tags = yield* all<{ tag: string; n: number }>(
+        `SELECT g.tag, COUNT(*) AS n FROM thread_tags g JOIN threads t ON t.id = g.thread_id
+         WHERE t.board_id = ? GROUP BY g.tag ORDER BY n DESC, g.tag LIMIT 12`,
+        board.id,
+      );
       const page = rows.slice(0, THREADS_PER_PAGE);
       const last = page.at(-1);
       return new BoardWithThreads({
@@ -381,18 +512,19 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         threads: page.map(toThread),
         nextCursor:
           rows.length > THREADS_PER_PAGE && last ? encodeCursor(last.last_post_at, last.id) : null,
+        tags: tags.map((t) => new TagCount({ tag: t.tag, count: t.n })),
       });
     });
 
   const createBoard = (actor: Actor, input: { slug: string; name: string; description: string }) =>
     Effect.gen(function* () {
       if ((yield* roleOf(actor)) !== "admin") {
-        return yield* Effect.fail(new Forbidden({ message: "Only admins can create boards." }));
+        return yield* Effect.fail(new Forbidden({ message: m("onlyAdminsBoards") }));
       }
       const existing = yield* first(`SELECT id FROM boards WHERE slug = ?`, input.slug);
       if (existing) {
         return yield* Effect.fail(
-          new Conflict({ message: `Board "${input.slug}" already exists` }),
+          new Conflict({ message: m("boardExists", { slug: input.slug }) }),
         );
       }
       const board = new Board({
@@ -412,6 +544,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         board.description,
         board.createdAt,
       );
+      yield* logMod(actor, "board.create", "board", board.slug, board.name);
       return board;
     });
 
@@ -428,7 +561,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     input: { name?: string; description?: string },
   ) =>
     Effect.gen(function* () {
-      yield* requireAdmin(actor, "Only admins can edit boards.");
+      yield* requireAdmin(actor, m("onlyAdminsBoards"));
       const board = yield* findBoard(slug);
       yield* run(
         `UPDATE boards SET name = ?, description = ? WHERE id = ?`,
@@ -436,13 +569,14 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         input.description ?? board.description,
         board.id,
       );
+      yield* logMod(actor, "board.update", "board", slug, input.name ?? board.name);
       return yield* findBoard(slug);
     });
 
   /** Deletes a board with all its threads and posts. */
   const deleteBoard = (actor: Actor, slug: string) =>
     Effect.gen(function* () {
-      yield* requireAdmin(actor, "Only admins can delete boards.");
+      yield* requireAdmin(actor, m("onlyAdminsBoards"));
       const board = yield* findBoard(slug);
       yield* batch([
         stmt(
@@ -452,12 +586,13 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         ),
         stmt(`DELETE FROM boards WHERE id = ?`, board.id),
       ]);
+      yield* logMod(actor, "board.delete", "board", slug, board.name);
     });
 
   /** Sets the board order; `slugs` must list every board exactly once. */
   const reorderBoards = (actor: Actor, slugs: readonly string[]) =>
     Effect.gen(function* () {
-      yield* requireAdmin(actor, "Only admins can reorder boards.");
+      yield* requireAdmin(actor, m("onlyAdminsBoards"));
       const existing = yield* all<{ slug: string }>(`SELECT slug FROM boards`);
       const known = new Set(existing.map((b) => b.slug));
       if (
@@ -465,11 +600,12 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         new Set(slugs).size !== slugs.length ||
         !slugs.every((x) => known.has(x))
       ) {
-        return yield* Effect.fail(new BadRequest({ message: "List every board exactly once." }));
+        return yield* Effect.fail(new BadRequest({ message: m("listEveryBoard") }));
       }
       yield* batch(
         slugs.map((slug, i) => stmt(`UPDATE boards SET position = ? WHERE slug = ?`, i, slug)),
       );
+      yield* logMod(actor, "board.reorder", "board", "*", slugs.join(", "));
       return yield* listBoards();
     });
 
@@ -480,7 +616,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       Effect.flatMap((row) =>
         row
           ? Effect.succeed(toThread(row))
-          : Effect.fail(new NotFound({ message: `Thread "${id}" not found` })),
+          : Effect.fail(new NotFound({ message: m("threadNotFound") })),
       ),
     );
 
@@ -529,9 +665,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const findPostRow = (id: string) =>
     first<PostRow>(`${POST_SELECT} WHERE p.id = ?`, id).pipe(
       Effect.flatMap((row) =>
-        row
-          ? Effect.succeed(row)
-          : Effect.fail(new NotFound({ message: `Post "${id}" not found` })),
+        row ? Effect.succeed(row) : Effect.fail(new NotFound({ message: m("postNotFound") })),
       ),
     );
 
@@ -545,7 +679,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const getThread = (id: string, viewer: Actor | null, cursor?: string) =>
     Effect.gen(function* () {
       const thread = yield* findThread(id, viewer);
-      const after = yield* decodeCursor(cursor, 2);
+      const after = yield* decodeCursor(cursor, 2, m("invalidCursor"));
       const board = yield* first<BoardRow>(`${BOARD_SELECT} WHERE b.id = ?`, thread.boardId);
       const rows = after
         ? yield* all<PostRow>(
@@ -572,6 +706,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         posts: yield* toPosts(page, viewer),
         nextCursor:
           rows.length > POSTS_PER_PAGE && last ? encodeCursor(last.created_at, last.id) : null,
+        poll: yield* pollFor(thread.id, viewer),
       });
     });
 
@@ -593,49 +728,112 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       ),
     ]);
 
-  const createThread = (actor: Actor, slug: string, input: { title: string; body: string }) =>
+  const createThread = (
+    actor: Actor,
+    slug: string,
+    input: {
+      title: string;
+      body: string;
+      tags?: readonly string[];
+      poll?: { question: string; options: readonly string[]; multiple: boolean };
+    },
+  ) =>
     Effect.gen(function* () {
       yield* ensureCanWrite(actor);
       const board = yield* findBoard(slug);
+      const tags = yield* normalizeTags(input.tags);
+      const pollOptions = input.poll
+        ? [...new Set(input.poll.options.map((o) => o.trim()).filter(Boolean))]
+        : [];
+      if (
+        input.poll &&
+        (!input.poll.question.trim() ||
+          pollOptions.length < 2 ||
+          pollOptions.length > 10 ||
+          pollOptions.some((o) => o.length > 120))
+      ) {
+        return yield* Effect.fail(new BadRequest({ message: m("pollInvalid") }));
+      }
       const id = newId();
       const at = now();
-      yield* run(
-        `INSERT INTO threads (id, board_id, title, author, author_id, created_at, last_post_at, post_count)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-        id,
-        board.id,
-        input.title,
-        actor.name,
-        actor.id,
-        at,
-        at,
-      );
+      yield* batch([
+        stmt(
+          `INSERT INTO threads (id, board_id, title, author, author_id, created_at, last_post_at, post_count)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+          id,
+          board.id,
+          input.title,
+          actor.name,
+          actor.id,
+          at,
+          at,
+        ),
+        ...tags.map((tag) =>
+          stmt(`INSERT INTO thread_tags (thread_id, tag) VALUES (?, ?)`, id, tag),
+        ),
+        ...(input.poll
+          ? [
+              stmt(
+                `INSERT INTO polls (thread_id, question, multiple, created_at) VALUES (?, ?, ?, ?)`,
+                id,
+                input.poll.question.trim(),
+                input.poll.multiple ? 1 : 0,
+                at,
+              ),
+              ...pollOptions.map((label, i) =>
+                stmt(
+                  `INSERT INTO poll_options (id, thread_id, label, position) VALUES (?, ?, ?, ?)`,
+                  newId(),
+                  id,
+                  label,
+                  i,
+                ),
+              ),
+            ]
+          : []),
+      ]);
       yield* insertPost(actor, id, input.body, input.title, at);
       return yield* findThread(id, actor);
     });
 
-  const updateThread = (actor: Actor, id: string, input: { title: string }) =>
+  const updateThread = (
+    actor: Actor,
+    id: string,
+    input: { title?: string; tags?: readonly string[] },
+  ) =>
     Effect.gen(function* () {
       yield* ensureCanWrite(actor);
       const thread = yield* findThread(id);
-      yield* requireOwnerOrModerator(actor, thread.authorId, "threads");
-      const firstPost = yield* first<{ id: string }>(
-        `SELECT id FROM posts WHERE thread_id = ? ORDER BY created_at, id LIMIT 1`,
-        id,
-      );
-      yield* batch([
-        stmt(`UPDATE threads SET title = ? WHERE id = ?`, input.title, id),
-        ...(firstPost
-          ? [stmt(`UPDATE search_fts SET title = ? WHERE post_id = ?`, input.title, firstPost.id)]
-          : []),
-      ]);
+      const asModerator = yield* requireOwnerOrModerator(actor, thread.authorId, "threads");
+      const statements: D1StatementLike[] = [];
+      if (input.title !== undefined) {
+        const firstPost = yield* first<{ id: string }>(
+          `SELECT id FROM posts WHERE thread_id = ? ORDER BY created_at, id LIMIT 1`,
+          id,
+        );
+        statements.push(stmt(`UPDATE threads SET title = ? WHERE id = ?`, input.title, id));
+        if (firstPost) {
+          statements.push(
+            stmt(`UPDATE search_fts SET title = ? WHERE post_id = ?`, input.title, firstPost.id),
+          );
+        }
+      }
+      if (input.tags !== undefined) {
+        const tags = yield* normalizeTags(input.tags);
+        statements.push(stmt(`DELETE FROM thread_tags WHERE thread_id = ?`, id));
+        for (const tag of tags) {
+          statements.push(stmt(`INSERT INTO thread_tags (thread_id, tag) VALUES (?, ?)`, id, tag));
+        }
+      }
+      if (statements.length) yield* batch(statements);
+      if (asModerator) yield* logMod(actor, "thread.edit", "thread", id, thread.title);
       return yield* findThread(id, actor);
     });
 
   const deleteThread = (actor: Actor, id: string) =>
     Effect.gen(function* () {
       const thread = yield* findThread(id);
-      yield* requireOwnerOrModerator(actor, thread.authorId, "threads");
+      const asModerator = yield* requireOwnerOrModerator(actor, thread.authorId, "threads");
       yield* batch([
         stmt(
           `DELETE FROM search_fts WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?)`,
@@ -643,6 +841,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         ),
         stmt(`DELETE FROM threads WHERE id = ?`, id),
       ]);
+      if (asModerator) yield* logMod(actor, "thread.delete", "thread", id, thread.title);
     });
 
   const moderateThread = (
@@ -651,15 +850,111 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     input: { pinned?: boolean; locked?: boolean },
   ) =>
     Effect.gen(function* () {
-      yield* findThread(id);
+      const thread = yield* findThread(id);
       yield* requireModerator(actor);
       if (input.pinned !== undefined) {
         yield* run(`UPDATE threads SET pinned = ? WHERE id = ?`, input.pinned ? 1 : 0, id);
+        yield* logMod(
+          actor,
+          input.pinned ? "thread.pin" : "thread.unpin",
+          "thread",
+          id,
+          thread.title,
+        );
       }
       if (input.locked !== undefined) {
         yield* run(`UPDATE threads SET locked = ? WHERE id = ?`, input.locked ? 1 : 0, id);
+        yield* logMod(
+          actor,
+          input.locked ? "thread.lock" : "thread.unlock",
+          "thread",
+          id,
+          thread.title,
+        );
       }
       return yield* findThread(id, actor);
+    });
+
+  // --- Polls ---
+
+  const pollFor = (threadId: string, viewer: Actor | null) =>
+    Effect.gen(function* () {
+      const poll = yield* first<{ question: string; multiple: number; closed: number }>(
+        `SELECT question, multiple, closed FROM polls WHERE thread_id = ?`,
+        threadId,
+      );
+      if (!poll) return null;
+      const choices = yield* all<{ id: string; label: string; votes: number }>(
+        `SELECT o.id, o.label, (SELECT COUNT(*) FROM poll_votes v WHERE v.option_id = o.id) AS votes
+         FROM poll_options o WHERE o.thread_id = ? ORDER BY o.position`,
+        threadId,
+      );
+      const mine = viewer
+        ? yield* all<{ option_id: string }>(
+            `SELECT option_id FROM poll_votes WHERE thread_id = ? AND user_id = ?`,
+            threadId,
+            viewer.id,
+          )
+        : [];
+      const voters = yield* first<{ n: number }>(
+        `SELECT COUNT(DISTINCT user_id) AS n FROM poll_votes WHERE thread_id = ?`,
+        threadId,
+      );
+      return new Poll({
+        question: poll.question,
+        multiple: poll.multiple === 1,
+        closed: poll.closed === 1,
+        options: choices.map((o) => new PollOption(o)),
+        myVotes: mine.map((v) => v.option_id),
+        voters: voters?.n ?? 0,
+      });
+    });
+
+  /** Replaces the actor's votes; an empty list takes them back. */
+  const vote = (actor: Actor, threadId: string, optionIds: readonly string[]) =>
+    Effect.gen(function* () {
+      yield* ensureCanWrite(actor);
+      const poll = yield* pollFor(threadId, actor);
+      if (!poll) return yield* Effect.fail(new NotFound({ message: m("pollMissing") }));
+      if (poll.closed) return yield* Effect.fail(new Forbidden({ message: m("pollClosed") }));
+      const ids = [...new Set(optionIds)];
+      const known = new Set(poll.options.map((o) => o.id));
+      if (!ids.every((id) => known.has(id))) {
+        return yield* Effect.fail(new BadRequest({ message: m("pollChoice") }));
+      }
+      if (!poll.multiple && ids.length > 1) {
+        return yield* Effect.fail(new BadRequest({ message: m("pollSingle") }));
+      }
+      const at = now();
+      yield* batch([
+        stmt(`DELETE FROM poll_votes WHERE thread_id = ? AND user_id = ?`, threadId, actor.id),
+        ...ids.map((optionId) =>
+          stmt(
+            `INSERT INTO poll_votes (option_id, thread_id, user_id, created_at) VALUES (?, ?, ?, ?)`,
+            optionId,
+            threadId,
+            actor.id,
+            at,
+          ),
+        ),
+      ]);
+      return (yield* pollFor(threadId, actor))!;
+    });
+
+  const closePoll = (actor: Actor, threadId: string, closed: boolean) =>
+    Effect.gen(function* () {
+      const thread = yield* findThread(threadId);
+      const asModerator = yield* requireOwnerOrModerator(actor, thread.authorId, "threads");
+      const changed = yield* run(
+        `UPDATE polls SET closed = ? WHERE thread_id = ?`,
+        closed ? 1 : 0,
+        threadId,
+      );
+      if (changed === 0) return yield* Effect.fail(new NotFound({ message: m("pollMissing") }));
+      if (asModerator) {
+        yield* logMod(actor, closed ? "poll.close" : "poll.open", "thread", threadId, thread.title);
+      }
+      return (yield* pollFor(threadId, actor))!;
     });
 
   /** Marks a reply as the answer (or clears it). Thread author or moderators. */
@@ -674,9 +969,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
           id,
         );
         if (!post) {
-          return yield* Effect.fail(
-            new BadRequest({ message: "That post is not in this thread." }),
-          );
+          return yield* Effect.fail(new BadRequest({ message: m("postNotInThread") }));
         }
       }
       yield* run(`UPDATE threads SET solved_post_id = ? WHERE id = ?`, postId, id);
@@ -733,8 +1026,9 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       const recipients = new Map<string, "mention" | "reply">();
       const handles = extractMentions(body);
       if (handles.length) {
+        yield* ensureHandles();
         const mentioned = yield* all<{ id: string }>(
-          `SELECT id FROM "user" WHERE REPLACE(name, ' ', '') COLLATE NOCASE IN (${handles.map(() => "?").join(", ")})`,
+          `SELECT user_id AS id FROM user_handles WHERE handle IN (${handles.map(() => "?").join(", ")})`,
           ...handles,
         );
         for (const u of mentioned) recipients.set(u.id, "mention");
@@ -806,7 +1100,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       yield* ensureCanWrite(actor);
       const thread = yield* findThread(threadId);
       if (thread.locked && !(yield* isModerator(actor))) {
-        return yield* Effect.fail(new Forbidden({ message: "This thread is locked." }));
+        return yield* Effect.fail(new Forbidden({ message: m("threadLocked") }));
       }
       const id = yield* insertPost(actor, threadId, body);
       return yield* getPost(id, actor);
@@ -816,27 +1110,54 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     Effect.gen(function* () {
       yield* ensureCanWrite(actor);
       const post = yield* findPostRow(id);
-      yield* requireOwnerOrModerator(actor, post.author_id, "posts");
+      const asModerator = yield* requireOwnerOrModerator(actor, post.author_id, "posts");
+      if (body === post.body) return yield* getPost(id, actor);
+      const at = now();
       yield* batch([
-        stmt(`UPDATE posts SET body = ?, edited_at = ? WHERE id = ?`, body, now(), id),
+        stmt(
+          `INSERT INTO post_revisions (id, post_id, body, editor_id, created_at) VALUES (?, ?, ?, ?, ?)`,
+          newId(),
+          id,
+          post.body,
+          actor.id,
+          at,
+        ),
+        stmt(`UPDATE posts SET body = ?, edited_at = ? WHERE id = ?`, body, at, id),
         stmt(`UPDATE search_fts SET body = ? WHERE post_id = ?`, body, id),
       ]);
+      if (asModerator) yield* logMod(actor, "post.edit", "post", id, post.body);
       return yield* getPost(id, actor);
+    });
+
+  /** Earlier versions of a post, oldest first. Author and moderators only. */
+  const revisions = (actor: Actor, postId: string) =>
+    Effect.gen(function* () {
+      const post = yield* findPostRow(postId);
+      if (post.author_id !== actor.id && !(yield* isModerator(actor))) {
+        return yield* Effect.fail(new Forbidden({ message: m("revisionsHidden") }));
+      }
+      const rows = yield* all<{ body: string; created_at: string; editor_name: string | null }>(
+        `SELECT r.body, r.created_at, u.name AS editor_name FROM post_revisions r
+         LEFT JOIN "user" u ON u.id = r.editor_id
+         WHERE r.post_id = ? ORDER BY r.created_at, r.id`,
+        postId,
+      );
+      return rows.map(
+        (r) => new Revision({ body: r.body, replacedAt: r.created_at, editorName: r.editor_name }),
+      );
     });
 
   /** Deletes a reply. The opening post can't be deleted on its own; delete the thread instead. */
   const deletePost = (actor: Actor, id: string) =>
     Effect.gen(function* () {
       const post = yield* findPostRow(id);
-      yield* requireOwnerOrModerator(actor, post.author_id, "posts");
+      const asModerator = yield* requireOwnerOrModerator(actor, post.author_id, "posts");
       const opening = yield* first<{ id: string }>(
         `SELECT id FROM posts WHERE thread_id = ? ORDER BY created_at, id LIMIT 1`,
         post.thread_id,
       );
       if (opening?.id === id) {
-        return yield* Effect.fail(
-          new BadRequest({ message: "Delete the thread to remove its opening post." }),
-        );
+        return yield* Effect.fail(new BadRequest({ message: m("deleteOpening") }));
       }
       yield* batch([
         stmt(`DELETE FROM search_fts WHERE post_id = ?`, id),
@@ -848,6 +1169,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
           post.thread_id,
         ),
       ]);
+      if (asModerator) yield* logMod(actor, "post.delete", "post", id, post.body);
       return post.thread_id;
     });
 
@@ -933,8 +1255,9 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         id,
       );
       if (changed === 0) {
-        return yield* Effect.fail(new NotFound({ message: "No open report with that id." }));
+        return yield* Effect.fail(new NotFound({ message: m("noOpenReport") }));
       }
+      yield* logMod(actor, "report.resolve", "report", id);
     });
 
   // --- Users ---
@@ -960,20 +1283,31 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         postCount: yield* postCountOf(actor.id),
         ban: yield* activeBan(actor.id),
         emailDigest: settings?.email_digest === 1,
+        handle: yield* handleOfUser(actor.id),
+        unreadMessages: yield* unreadConversations(actor),
       });
+    });
+
+  const handleOfUser = (userId: string) =>
+    Effect.gen(function* () {
+      yield* ensureHandles();
+      const row = yield* first<{ handle: string }>(
+        `SELECT handle FROM user_handles WHERE user_id = ?`,
+        userId,
+      );
+      return row?.handle ?? "";
     });
 
   /** By id, or by handle when `id` is `@handle`. */
   const findUser = (id: string) =>
-    (id.startsWith("@")
-      ? first<UserRow>(
-          `${USER_SELECT} WHERE REPLACE(u.name, ' ', '') = ? COLLATE NOCASE ORDER BY u.createdAt LIMIT 1`,
-          id.slice(1),
-        )
-      : first<UserRow>(`${USER_SELECT} WHERE u.id = ?`, id)
-    ).pipe(
+    ensureHandles().pipe(
+      Effect.flatMap(() =>
+        id.startsWith("@")
+          ? first<UserRow>(`${USER_SELECT} WHERE h.handle = ?`, id.slice(1))
+          : first<UserRow>(`${USER_SELECT} WHERE u.id = ?`, id),
+      ),
       Effect.flatMap((row) =>
-        row ? Effect.succeed(row) : Effect.fail(new NotFound({ message: "User not found." })),
+        row ? Effect.succeed(row) : Effect.fail(new NotFound({ message: m("userNotFound") })),
       ),
     );
 
@@ -999,6 +1333,13 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       return new UserProfile({
         user: toPublicUser(user),
         ban: viewer && (yield* isModerator(viewer)) ? yield* activeBan(user.id) : null,
+        blocked: viewer
+          ? !!(yield* first(
+              `SELECT 1 FROM user_blocks WHERE user_id = ? AND blocked_id = ?`,
+              viewer.id,
+              user.id,
+            ))
+          : false,
         threadCount: counts?.threads ?? 0,
         postCount: counts?.posts ?? 0,
         threads: threads.map(toThread),
@@ -1011,9 +1352,10 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     Effect.gen(function* () {
       const term = query.trim().replace(/^@/, "");
       if (!term) return [];
+      yield* ensureHandles();
       const like = `${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
       const rows = yield* all<UserRow>(
-        `${USER_SELECT} WHERE u.name LIKE ? ESCAPE '\\' OR REPLACE(u.name, ' ', '') LIKE ? ESCAPE '\\'
+        `${USER_SELECT} WHERE u.name LIKE ? ESCAPE '\\' OR h.handle LIKE ? ESCAPE '\\'
          ORDER BY u.name LIMIT 8`,
         like,
         like,
@@ -1024,13 +1366,11 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   const setRole = (actor: Actor, userId: string, role: "member" | "moderator") =>
     Effect.gen(function* () {
       if ((yield* roleOf(actor)) !== "admin") {
-        return yield* Effect.fail(new Forbidden({ message: "Only admins can change roles." }));
+        return yield* Effect.fail(new Forbidden({ message: m("onlyAdminsRoles") }));
       }
       const user = yield* findUser(userId);
       if (options.adminEmails.has(user.email.toLowerCase())) {
-        return yield* Effect.fail(
-          new BadRequest({ message: "Admins are set with ADMIN_EMAILS, not here." }),
-        );
+        return yield* Effect.fail(new BadRequest({ message: m("adminsFromEnv") }));
       }
       if (role === "moderator") {
         yield* run(
@@ -1041,6 +1381,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       } else {
         yield* run(`DELETE FROM user_roles WHERE user_id = ?`, userId);
       }
+      yield* logMod(actor, `role.${role}`, "user", userId, user.name);
       return toPublicUser(yield* findUser(userId));
     });
 
@@ -1110,7 +1451,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
 
   const search = (
     query: string,
-    filters: { board?: string; authorId?: string; solved?: boolean } = {},
+    filters: { board?: string; authorId?: string; solved?: boolean; tag?: string } = {},
   ) =>
     Effect.gen(function* () {
       const match = toFtsQuery(query);
@@ -1124,6 +1465,10 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       if (filters.authorId) {
         where.push("p.author_id = ?");
         params.push(filters.authorId);
+      }
+      if (filters.tag) {
+        where.push("EXISTS (SELECT 1 FROM thread_tags g WHERE g.thread_id = t.id AND g.tag = ?)");
+        params.push(filters.tag);
       }
       if (filters.solved !== undefined) {
         where.push(filters.solved ? "t.solved_post_id IS NOT NULL" : "t.solved_post_id IS NULL");
@@ -1153,9 +1498,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       yield* requireModerator(actor);
       const user = yield* findUser(userId);
       if (roleFor(user.email, user.role) !== "member") {
-        return yield* Effect.fail(
-          new BadRequest({ message: "Moderators and admins can't be banned." }),
-        );
+        return yield* Effect.fail(new BadRequest({ message: m("cantBanMods") }));
       }
       const at = now();
       const until =
@@ -1172,6 +1515,13 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
         actor.id,
         at,
       );
+      yield* logMod(
+        actor,
+        "user.ban",
+        "user",
+        user.id,
+        `${user.name}: ${input.reason} (${input.days === null ? "∞" : `${input.days}d`})`,
+      );
       return new Ban({ reason: input.reason, until });
     });
 
@@ -1179,13 +1529,33 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     Effect.gen(function* () {
       yield* requireModerator(actor);
       const user = yield* findUser(userId);
-      yield* run(`DELETE FROM bans WHERE user_id = ?`, user.id);
+      const lifted = yield* run(`DELETE FROM bans WHERE user_id = ?`, user.id);
+      if (lifted) yield* logMod(actor, "user.unban", "user", user.id, user.name);
     });
 
   // --- Settings, push, digests ---
 
-  const updateSettings = (actor: Actor, input: { emailDigest?: boolean }) =>
+  const updateSettings = (actor: Actor, input: { emailDigest?: boolean; handle?: string }) =>
     Effect.gen(function* () {
+      if (input.handle !== undefined) {
+        const handle = input.handle.trim().replace(/^@/, "");
+        if (!HANDLE.test(handle)) {
+          return yield* Effect.fail(new BadRequest({ message: m("handleInvalid") }));
+        }
+        const taken = yield* first<{ user_id: string }>(
+          `SELECT user_id FROM user_handles WHERE handle = ?`,
+          handle,
+        );
+        if (taken && taken.user_id !== actor.id) {
+          return yield* Effect.fail(new Conflict({ message: m("handleTaken", { handle }) }));
+        }
+        yield* run(
+          `INSERT INTO user_handles (user_id, handle) VALUES (?, ?)
+           ON CONFLICT (user_id) DO UPDATE SET handle = excluded.handle`,
+          actor.id,
+          handle,
+        );
+      }
       if (input.emailDigest !== undefined) {
         yield* run(
           `INSERT INTO user_settings (user_id, email_digest) VALUES (?, ?)
@@ -1203,7 +1573,7 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
   ) =>
     Effect.gen(function* () {
       if (!sub.endpoint.startsWith("https://")) {
-        return yield* Effect.fail(new BadRequest({ message: "Invalid push endpoint." }));
+        return yield* Effect.fail(new BadRequest({ message: m("invalidPushEndpoint") }));
       }
       yield* run(
         `INSERT INTO push_subscriptions (endpoint, user_id, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?)
@@ -1344,6 +1714,19 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
           actor.id,
         ),
         uploads: yield* all(`SELECT key, created_at FROM uploads WHERE user_id = ?`, actor.id),
+        handle: yield* handleOfUser(actor.id),
+        messages: yield* all(
+          `SELECT conversation_id, body, created_at FROM messages WHERE author_id = ? ORDER BY created_at`,
+          actor.id,
+        ),
+        pollVotes: yield* all(
+          `SELECT thread_id, option_id, created_at FROM poll_votes WHERE user_id = ?`,
+          actor.id,
+        ),
+        blocks: yield* all(
+          `SELECT blocked_id, created_at FROM user_blocks WHERE user_id = ?`,
+          actor.id,
+        ),
         pushSubscriptions: yield* all(
           `SELECT created_at FROM push_subscriptions WHERE user_id = ?`,
           actor.id,
@@ -1392,6 +1775,255 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
       }
       // Cascades to sessions, accounts, reactions, notifications, settings, subscriptions, …
       yield* run(`DELETE FROM "user" WHERE id = ?`, actor.id);
+    });
+
+  // --- Blocks and private messages ---
+
+  const setBlocked = (actor: Actor, userId: string, blocked: boolean) =>
+    Effect.gen(function* () {
+      const user = yield* findUser(userId);
+      if (user.id === actor.id) {
+        return yield* Effect.fail(new BadRequest({ message: m("messageSelf") }));
+      }
+      if (blocked) {
+        yield* run(
+          `INSERT OR IGNORE INTO user_blocks (user_id, blocked_id, created_at) VALUES (?, ?, ?)`,
+          actor.id,
+          user.id,
+          now(),
+        );
+      } else {
+        yield* run(
+          `DELETE FROM user_blocks WHERE user_id = ? AND blocked_id = ?`,
+          actor.id,
+          user.id,
+        );
+      }
+    });
+
+  /** Whether either person blocked the other. */
+  const blockedBetween = (a: string, b: string) =>
+    first(
+      `SELECT 1 FROM user_blocks WHERE (user_id = ? AND blocked_id = ?) OR (user_id = ? AND blocked_id = ?)`,
+      a,
+      b,
+      b,
+      a,
+    ).pipe(Effect.map((row) => !!row));
+
+  interface ConversationRow {
+    id: string;
+    last_message_at: string;
+    last_read_at: string;
+    last_body: string | null;
+    last_author: string | null;
+    other_id: string | null;
+  }
+  const CONVERSATION_SELECT = `SELECT c.id, c.last_message_at, me.last_read_at,
+      (SELECT body FROM messages x WHERE x.conversation_id = c.id ORDER BY x.created_at DESC, x.id DESC LIMIT 1) AS last_body,
+      (SELECT author_id FROM messages x WHERE x.conversation_id = c.id ORDER BY x.created_at DESC, x.id DESC LIMIT 1) AS last_author,
+      (SELECT o.user_id FROM conversation_members o WHERE o.conversation_id = c.id AND o.user_id != me.user_id) AS other_id
+    FROM conversations c
+    JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ?`;
+
+  const toConversation = (actor: Actor, row: ConversationRow) =>
+    Effect.gen(function* () {
+      const other = row.other_id
+        ? yield* first<UserRow>(`${USER_SELECT} WHERE u.id = ?`, row.other_id)
+        : null;
+      return new Conversation({
+        id: row.id,
+        other: other ? toPublicUser(other) : null,
+        lastMessage: (row.last_body ?? "").slice(0, 140),
+        lastMessageAt: row.last_message_at,
+        unread: row.last_message_at > row.last_read_at && row.last_author !== actor.id,
+      });
+    });
+
+  const listConversations = (actor: Actor) =>
+    Effect.gen(function* () {
+      yield* ensureHandles();
+      const rows = yield* all<ConversationRow>(
+        `${CONVERSATION_SELECT} ORDER BY c.last_message_at DESC LIMIT 50`,
+        actor.id,
+      );
+      const result: Conversation[] = [];
+      for (const row of rows) result.push(yield* toConversation(actor, row));
+      return result;
+    });
+
+  const unreadConversations = (actor: Actor) =>
+    first<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM conversations c
+       JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ?
+       WHERE c.last_message_at > me.last_read_at
+         AND (SELECT author_id FROM messages x WHERE x.conversation_id = c.id
+              ORDER BY x.created_at DESC, x.id DESC LIMIT 1) IS NOT ?`,
+      actor.id,
+      actor.id,
+    ).pipe(Effect.map((r) => r?.n ?? 0));
+
+  const findConversation = (actor: Actor, id: string) =>
+    first<ConversationRow>(`${CONVERSATION_SELECT} WHERE c.id = ?`, actor.id, id).pipe(
+      Effect.flatMap((row) =>
+        row
+          ? Effect.succeed(row)
+          : Effect.fail(new NotFound({ message: m("conversationNotFound") })),
+      ),
+    );
+
+  /** Whether the actor takes part in the conversation (for the live socket). */
+  const isMember = (actor: Actor, conversationId: string) =>
+    first(
+      `SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?`,
+      conversationId,
+      actor.id,
+    ).pipe(Effect.map((row) => !!row));
+
+  /** A page of messages, newest page first; marks the conversation read. */
+  const getConversation = (actor: Actor, id: string, cursor?: string) =>
+    Effect.gen(function* () {
+      const row = yield* findConversation(actor, id);
+      const before = yield* decodeCursor(cursor, 2, m("invalidCursor"));
+      const rows = before
+        ? yield* all<Parameters<typeof toMessage>[0]>(
+            `${MESSAGE_SELECT} WHERE x.conversation_id = ?
+               AND (x.created_at < ? OR (x.created_at = ? AND x.id < ?))
+             ORDER BY x.created_at DESC, x.id DESC LIMIT 51`,
+            id,
+            before[0],
+            before[0],
+            before[1],
+          )
+        : yield* all<Parameters<typeof toMessage>[0]>(
+            `${MESSAGE_SELECT} WHERE x.conversation_id = ? ORDER BY x.created_at DESC, x.id DESC LIMIT 51`,
+            id,
+          );
+      const page = rows.slice(0, 50);
+      const oldest = page.at(-1);
+      yield* run(
+        `UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`,
+        now(),
+        id,
+        actor.id,
+      );
+      return new ConversationPage({
+        conversation: yield* toConversation(actor, { ...row, last_read_at: row.last_message_at }),
+        messages: page.toReversed().map(toMessage),
+        nextCursor: rows.length > 50 && oldest ? encodeCursor(oldest.created_at, oldest.id) : null,
+      });
+    });
+
+  const sendMessage = (actor: Actor, conversationId: string, body: string) =>
+    Effect.gen(function* () {
+      yield* ensureCanWrite(actor);
+      const row = yield* findConversation(actor, conversationId);
+      if (row.other_id && (yield* blockedBetween(actor.id, row.other_id))) {
+        return yield* Effect.fail(new Forbidden({ message: m("messageBlocked") }));
+      }
+      const id = newId();
+      const at = now();
+      yield* batch([
+        stmt(
+          `INSERT INTO messages (id, conversation_id, author_id, body, created_at) VALUES (?, ?, ?, ?, ?)`,
+          id,
+          conversationId,
+          actor.id,
+          body,
+          at,
+        ),
+        stmt(`UPDATE conversations SET last_message_at = ? WHERE id = ?`, at, conversationId),
+        stmt(
+          `UPDATE conversation_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?`,
+          at,
+          conversationId,
+          actor.id,
+        ),
+      ]);
+      if (row.other_id)
+        options.onMessage?.({ userId: row.other_id, actorName: actor.name, conversationId });
+      return toMessage({
+        id,
+        conversation_id: conversationId,
+        author_id: actor.id,
+        author: actor.name,
+        author_image: actor.image ?? null,
+        body,
+        created_at: at,
+      });
+    });
+
+  /** Opens (or reuses) the conversation with `userId` and sends the first message. */
+  const startConversation = (actor: Actor, userId: string, body: string) =>
+    Effect.gen(function* () {
+      yield* ensureCanWrite(actor);
+      const other = yield* findUser(userId);
+      if (other.id === actor.id) {
+        return yield* Effect.fail(new BadRequest({ message: m("messageSelf") }));
+      }
+      if (yield* blockedBetween(actor.id, other.id)) {
+        return yield* Effect.fail(new Forbidden({ message: m("messageBlocked") }));
+      }
+      const pairKey = [actor.id, other.id].toSorted().join(" ");
+      const existing = yield* first<{ id: string }>(
+        `SELECT id FROM conversations WHERE pair_key = ?`,
+        pairKey,
+      );
+      const id = existing?.id ?? newId();
+      if (!existing) {
+        const at = now();
+        yield* batch([
+          stmt(
+            `INSERT INTO conversations (id, pair_key, created_at, last_message_at) VALUES (?, ?, ?, ?)`,
+            id,
+            pairKey,
+            at,
+            at,
+          ),
+          stmt(
+            `INSERT INTO conversation_members (conversation_id, user_id) VALUES (?, ?)`,
+            id,
+            actor.id,
+          ),
+          stmt(
+            `INSERT INTO conversation_members (conversation_id, user_id) VALUES (?, ?)`,
+            id,
+            other.id,
+          ),
+        ]);
+      }
+      yield* sendMessage(actor, id, body);
+      return yield* getConversation(actor, id);
+    });
+
+  // --- Moderation log ---
+
+  const listModLog = (actor: Actor) =>
+    Effect.gen(function* () {
+      yield* requireModerator(actor);
+      const rows = yield* all<{
+        id: string;
+        actor_id: string | null;
+        actor_name: string;
+        action: string;
+        target_type: string;
+        target_id: string;
+        summary: string;
+        created_at: string;
+      }>(`SELECT * FROM mod_log ORDER BY created_at DESC, id DESC LIMIT 100`);
+      return rows.map(
+        (r) =>
+          new ModLogEntry({
+            id: r.id,
+            actorId: r.actor_id,
+            actorName: r.actor_name,
+            action: r.action,
+            targetType: r.target_type,
+            targetId: r.target_id,
+            summary: r.summary,
+            createdAt: r.created_at,
+          }),
+      );
     });
 
   // --- Stats ---
@@ -1486,6 +2118,17 @@ export const makeRepo = (db: D1Like, options: RepoOptions) => {
     exportAccount,
     deleteAccount,
     stats,
+    vote,
+    closePoll,
+    revisions,
+    setBlocked,
+    listConversations,
+    getConversation,
+    sendMessage,
+    startConversation,
+    isMember,
+    listModLog,
+    ensureHandles,
   };
 };
 

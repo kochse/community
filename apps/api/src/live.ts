@@ -9,10 +9,11 @@ export type LiveEvent =
   | { type: "post"; postId: string }
   | { type: "post-deleted"; postId: string }
   | { type: "thread" }
-  | { type: "thread-deleted" };
+  | { type: "thread-deleted" }
+  | { type: "message"; messageId: string };
 
 /**
- * One instance per thread (addressed by thread id). Holds the viewers' WebSockets, using
+ * One instance per thread (addressed by thread id) or conversation (`dm:<id>`). Holds the viewers' WebSockets, using
  * hibernation so idle connections cost nothing.
  */
 export class ThreadRoom extends Cloudflare.DurableObject<ThreadRoom>()(

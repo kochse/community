@@ -2,33 +2,28 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
-import * as Etag from "effect/http/Etag";
-import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Redacted from "effect/Redacted";
+import {
+  type ApiDeps,
+  apiPlatform,
+  makeApiLayer,
+  type PushMessage,
+  type RepoHooks,
+} from "./api.ts";
 import { type Auth, makeAuth } from "./auth.ts";
+import { backupDatabase } from "./backups.ts";
 import { Database } from "./database.ts";
-import { ClientConfig, CommunityApi, Forbidden, TooManyRequests } from "./domain.ts";
-import { type LiveEvent, ThreadRoom } from "./live.ts";
+import { ClientConfig } from "./domain.ts";
+import { ThreadRoom } from "./live.ts";
 import { renderDigest, sendMail } from "./mail.ts";
-import { type Actor, type D1Like, makeRepo, type NotifyEvent, requireActor } from "./repo.ts";
+import { type Lang, langFrom, messages } from "./messages.ts";
+import { type Actor, type D1Like, makeRepo } from "./repo.ts";
+import { Avatars, Backups, Uploads } from "./storage.ts";
 import { verifyTurnstile } from "./turnstile.ts";
 import { sendPush, type VapidKeys } from "./webpush.ts";
-import { Avatars, Uploads } from "./storage.ts";
-
-const HttpPlatformStub = Layer.succeed(HttpPlatform.HttpPlatform, {
-  platform: "web",
-  compression: {
-    algorithms: new Set<HttpPlatform.CompressionAlgorithm>(),
-    compressResponse: (response) => Effect.succeed(response),
-  },
-  fileResponse: () => Effect.die("HttpPlatform.fileResponse not supported"),
-  fileWebResponse: () => Effect.die("HttpPlatform.fileWebResponse not supported"),
-});
 
 const json = (status: number, body: unknown) =>
   HttpServerResponse.fromWeb(Response.json(body, { status }));
@@ -38,12 +33,13 @@ const AVATAR_PREFIX = "/api/avatars/";
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 const UPLOAD_PREFIX = "/api/uploads/";
 const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
+const THREAD_LIVE = /^\/api\/threads\/([^/]+)\/live$/;
+const CONVERSATION_LIVE = /^\/api\/conversations\/([^/]+)\/live$/;
 /** An optional setting: empty when not configured. */
 const optional = (name: string) => Config.String(name).pipe(Config.withDefault(""));
 /** fetch with a 5 s timeout, for best-effort calls. */
 const timedFetch: typeof fetch = (input, init) =>
   fetch(input, { ...init, signal: AbortSignal.timeout(5000) });
-const LIVE_PATH = /^\/api\/threads\/([^/]+)\/live$/;
 
 type ImageUpload =
   | { ok: true; body: ArrayBuffer; contentType: string }
@@ -56,16 +52,15 @@ const rejectImage = (response: HttpServerResponse.HttpServerResponse): ImageUplo
 /** Reads a raw image upload from the request body, checking type and size. */
 const readImage = (webRequest: Request, maxBytes: number) =>
   Effect.gen(function* () {
+    const m = messages(langFrom(webRequest.headers.get("accept-language")));
     const contentType = (webRequest.headers.get("content-type") ?? "").split(";")[0]!.trim();
-    if (!IMAGE_TYPES.has(contentType)) {
-      return rejectImage(json(415, { message: "Use a PNG, JPEG, WebP or GIF image." }));
-    }
-    const tooBig = json(413, { message: `Image must be ${maxBytes / 1024 / 1024} MB or smaller.` });
+    if (!IMAGE_TYPES.has(contentType)) return rejectImage(json(415, { message: m("imageType") }));
+    const tooBig = json(413, { message: m("imageTooBig", { mb: maxBytes / 1024 / 1024 }) });
     if (Number(webRequest.headers.get("content-length") ?? 0) > maxBytes) {
       return rejectImage(tooBig);
     }
     const body = yield* Effect.promise(() => webRequest.arrayBuffer());
-    if (body.byteLength === 0) return rejectImage(json(400, { message: "Empty upload." }));
+    if (body.byteLength === 0) return rejectImage(json(400, { message: m("emptyUpload") }));
     if (body.byteLength > maxBytes) return rejectImage(tooBig);
     const accepted: ImageUpload = { ok: true, body, contentType };
     return accepted;
@@ -78,8 +73,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const db = yield* Cloudflare.D1.QueryDatabase(Database);
     const avatars = yield* Cloudflare.R2.ReadWriteBucket(Avatars);
     const uploads = yield* Cloudflare.R2.ReadWriteBucket(Uploads);
+    const backups = yield* Cloudflare.R2.ReadWriteBucket(Backups);
     const rooms = yield* ThreadRoom;
-    // Writes (threads, posts, reactions, reports, uploads) per user.
+    // Writes (threads, posts, reactions, reports, messages, uploads) per user.
     const writeLimit = yield* Cloudflare.RateLimit("WRITE_LIMIT", {
       namespaceId: 1001,
       simple: { limit: 20, period: 60 },
@@ -129,44 +125,52 @@ export default class Api extends Cloudflare.Worker<Api>()(
       ),
     );
 
-    const getRepo = db.raw.pipe(
-      Effect.map((raw) => makeRepo(raw as unknown as D1Like, { adminEmails: admins })),
-    );
-
-    /** A repo that collects the notifications it creates into `events`. */
-    const getNotifyingRepo = (events: NotifyEvent[]) =>
+    /** A data layer for one request. */
+    const repoFor = (lang: Lang, hooks?: RepoHooks) =>
       db.raw.pipe(
         Effect.map((raw) =>
-          makeRepo(raw as unknown as D1Like, {
-            adminEmails: admins,
-            onNotify: (e) => events.push(...e),
+          makeRepo(raw as unknown as D1Like, { adminEmails: admins, lang, ...hooks }),
+        ),
+      );
+
+    /** The signed-in user, if any. */
+    const viewerOf = (headers: Headers) =>
+      Effect.gen(function* () {
+        const betterAuth = yield* getAuth;
+        const session = yield* Effect.promise(() => betterAuth.api.getSession({ headers }));
+        return session ? (session.user satisfies Actor as Actor) : null;
+      });
+
+    /**
+     * Counts a write against the user's budget. If the limiter itself fails, writes are allowed
+     * (an outage shouldn't stop the forum) and the failure is logged.
+     */
+    const allowWrite = (user: Actor) =>
+      writeLimit.limit({ key: user.id }).pipe(
+        Effect.map(({ success }) => success),
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            console.warn("rate limiter unavailable, allowing write", error);
+            return true;
           }),
         ),
       );
 
-    /** Sends web pushes for new notifications. Best effort, bounded by a timeout. */
-    const deliverPush = (events: readonly NotifyEvent[]) =>
+    /** Sends web pushes. Best effort, bounded by a timeout; expired subscriptions are removed. */
+    const deliverPush = (pushes: readonly PushMessage[]) =>
       Effect.gen(function* () {
-        if (!vapid || events.length === 0) return;
-        const repo = yield* getRepo;
-        const subs = yield* repo.pushSubscriptionsFor([...new Set(events.map((e) => e.userId))]);
+        if (!vapid || pushes.length === 0) return;
+        const repo = yield* repoFor("en");
+        const subs = yield* repo.pushSubscriptionsFor([...new Set(pushes.map((p) => p.userId))]);
         const gone = yield* Effect.promise(() =>
           Promise.all(
             subs.flatMap((sub) =>
-              events
-                .filter((e) => e.userId === sub.user_id)
-                .map(async (e) => {
+              pushes
+                .filter((p) => p.userId === sub.user_id)
+                .map(async ({ title, body, url, tag }) => {
                   const result = await sendPush(
                     sub,
-                    {
-                      title:
-                        e.kind === "mention"
-                          ? `${e.actorName} mentioned you`
-                          : `${e.actorName} replied`,
-                      body: e.threadTitle,
-                      url: `/t/${e.threadId}#p-${e.postId}`,
-                      tag: `thread-${e.threadId}`,
-                    },
+                    { title, body, url, tag },
                     vapid,
                     timedFetch,
                   ).catch(() => "failed" as const);
@@ -179,247 +183,6 @@ export default class Api extends Cloudflare.Worker<Api>()(
           if (endpoint) yield* repo.deletePushSubscription(endpoint);
         }
       });
-
-    /** New members (no posts yet) must pass Turnstile, when it's configured. */
-    const requireHuman = (
-      user: Actor,
-      token: string | undefined,
-      request: HttpServerRequest.HttpServerRequest,
-    ) =>
-      Effect.gen(function* () {
-        if (!turnstileSecret) return;
-        if ((yield* (yield* getRepo).postCountOf(user.id)) > 0) return;
-        const ip = request.headers["cf-connecting-ip"];
-        if (!(yield* Effect.promise(() => verifyTurnstile(turnstileSecret, token, ip)))) {
-          return yield* Effect.fail(
-            new Forbidden({ message: "Please complete the verification before your first post." }),
-          );
-        }
-      });
-
-    /** The signed-in user, if any. */
-    const viewerOf = (headers: Headers) =>
-      Effect.gen(function* () {
-        const betterAuth = yield* getAuth;
-        const session = yield* Effect.promise(() => betterAuth.api.getSession({ headers }));
-        return session ? (session.user satisfies Actor as Actor) : null;
-      });
-    const viewer = (request: HttpServerRequest.HttpServerRequest) =>
-      viewerOf(new Headers(request.headers));
-    const actor = (request: HttpServerRequest.HttpServerRequest, message?: string) =>
-      viewer(request).pipe(Effect.flatMap((v) => requireActor(v, message)));
-
-    /** Counts a write against the user's budget. Fails open if the limiter itself errors. */
-    const allowWrite = (user: Actor) =>
-      writeLimit.limit({ key: user.id }).pipe(
-        Effect.orElseSucceed(() => ({ success: true })),
-        Effect.flatMap(({ success }) =>
-          success
-            ? Effect.void
-            : Effect.fail(new TooManyRequests({ message: "Slow down — try again in a minute." })),
-        ),
-      );
-
-    /** Tells everyone watching a thread that something changed. Best effort. */
-    const broadcast = (threadId: string, event: LiveEvent) =>
-      rooms.getByName(threadId).broadcast(event).pipe(Effect.ignore);
-
-    const boards = HttpApiBuilder.group(CommunityApi, "boards", (h) =>
-      h
-        .handle("list", () => getRepo.pipe(Effect.flatMap((repo) => repo.listBoards())))
-        .handle("get", ({ params, query, request }) =>
-          Effect.gen(function* () {
-            const repo = yield* getRepo;
-            return yield* repo.getBoard(params.slug, yield* viewer(request), query.cursor);
-          }),
-        )
-        .handle("create", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to create a board.");
-            return yield* (yield* getRepo).createBoard(user, payload);
-          }),
-        )
-        .handle("update", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to edit boards.");
-            return yield* (yield* getRepo).updateBoard(user, params.slug, payload);
-          }),
-        )
-        .handle("delete", ({ params, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to delete boards.");
-            yield* (yield* getRepo).deleteBoard(user, params.slug);
-          }),
-        )
-        .handle("reorder", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to reorder boards.");
-            return yield* (yield* getRepo).reorderBoards(user, payload.slugs);
-          }),
-        ),
-    );
-
-    const threads = HttpApiBuilder.group(CommunityApi, "threads", (h) =>
-      h
-        .handle("get", ({ params, query, request }) =>
-          Effect.gen(function* () {
-            const repo = yield* getRepo;
-            return yield* repo.getThread(params.id, yield* viewer(request), query.cursor);
-          }),
-        )
-        .handle("create", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request);
-            yield* allowWrite(user);
-            yield* requireHuman(user, payload.turnstileToken, request);
-            const events: NotifyEvent[] = [];
-            const thread = yield* (yield* getNotifyingRepo(events)).createThread(
-              user,
-              params.slug,
-              payload,
-            );
-            yield* deliverPush(events);
-            return thread;
-          }),
-        )
-        .handle("update", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to edit.");
-            const thread = yield* (yield* getRepo).updateThread(user, params.id, payload);
-            yield* broadcast(thread.id, { type: "thread" });
-            return thread;
-          }),
-        )
-        .handle("delete", ({ params, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to delete.");
-            yield* (yield* getRepo).deleteThread(user, params.id);
-            yield* broadcast(params.id, { type: "thread-deleted" });
-          }),
-        )
-        .handle("moderate", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to moderate.");
-            const thread = yield* (yield* getRepo).moderateThread(user, params.id, payload);
-            yield* broadcast(thread.id, { type: "thread" });
-            return thread;
-          }),
-        )
-        .handle("subscribe", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to follow threads.");
-            return yield* (yield* getRepo).setSubscription(user, params.id, payload.subscribed);
-          }),
-        )
-        .handle("solve", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to mark an answer.");
-            const thread = yield* (yield* getRepo).solveThread(user, params.id, payload.postId);
-            yield* broadcast(thread.id, { type: "thread" });
-            return thread;
-          }),
-        ),
-    );
-
-    const posts = HttpApiBuilder.group(CommunityApi, "posts", (h) =>
-      h
-        .handle("create", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request);
-            yield* allowWrite(user);
-            yield* requireHuman(user, payload.turnstileToken, request);
-            const events: NotifyEvent[] = [];
-            const post = yield* (yield* getNotifyingRepo(events)).createPost(
-              user,
-              params.id,
-              payload.body,
-            );
-            yield* broadcast(post.threadId, { type: "post", postId: post.id });
-            yield* deliverPush(events);
-            return post;
-          }),
-        )
-        .handle("get", ({ params, request }) =>
-          Effect.gen(function* () {
-            const repo = yield* getRepo;
-            return yield* repo.getPost(params.id, yield* viewer(request));
-          }),
-        )
-        .handle("update", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to edit.");
-            const post = yield* (yield* getRepo).updatePost(user, params.id, payload.body);
-            yield* broadcast(post.threadId, { type: "post", postId: post.id });
-            return post;
-          }),
-        )
-        .handle("delete", ({ params, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to delete.");
-            const threadId = yield* (yield* getRepo).deletePost(user, params.id);
-            yield* broadcast(threadId, { type: "post-deleted", postId: params.id });
-          }),
-        )
-        .handle("react", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to react.");
-            yield* allowWrite(user);
-            const result = yield* (yield* getRepo).toggleReaction(user, params.id, payload.emoji);
-            yield* broadcast(result.threadId, { type: "post", postId: params.id });
-            return result.reactions;
-          }),
-        )
-        .handle("report", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to report.");
-            yield* allowWrite(user);
-            yield* (yield* getRepo).reportPost(user, params.id, payload.reason);
-          }),
-        ),
-    );
-
-    const users = HttpApiBuilder.group(CommunityApi, "users", (h) =>
-      h
-        .handle("me", ({ request }) =>
-          Effect.gen(function* () {
-            const user = yield* viewer(request);
-            return user ? yield* (yield* getRepo).me(user) : null;
-          }),
-        )
-        .handle("suggest", ({ query }) =>
-          getRepo.pipe(Effect.flatMap((repo) => repo.suggestUsers(query.q))),
-        )
-        .handle("get", ({ params, request }) =>
-          Effect.gen(function* () {
-            const repo = yield* getRepo;
-            return yield* repo.getUser(params.id, yield* viewer(request));
-          }),
-        )
-        .handle("setRole", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to change roles.");
-            return yield* (yield* getRepo).setRole(user, params.id, payload.role);
-          }),
-        )
-        .handle("ban", ({ params, payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to moderate.");
-            return yield* (yield* getRepo).banUser(user, params.id, payload);
-          }),
-        )
-        .handle("unban", ({ params, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to moderate.");
-            yield* (yield* getRepo).unbanUser(user, params.id);
-          }),
-        )
-        .handle("settings", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to change settings.");
-            return yield* (yield* getRepo).updateSettings(user, payload);
-          }),
-        ),
-    );
 
     /** Deletes every object under `prefix` in a bucket. */
     const deletePrefix = (bucketRaw: typeof avatars.raw, prefix: string) =>
@@ -435,60 +198,47 @@ export default class Api extends Cloudflare.Worker<Api>()(
         });
       });
 
-    const account = HttpApiBuilder.group(CommunityApi, "account", (h) =>
-      h
-        .handle("export", ({ request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to export your data.");
-            return yield* (yield* getRepo).exportAccount(user);
-          }),
-        )
-        .handle("delete", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to delete your account.");
-            yield* (yield* getRepo).deleteAccount(user, payload.deleteContent);
-            yield* deletePrefix(avatars.raw, `${user.id}/`);
-            // Images in kept posts stay; with the content gone, so are they.
-            if (payload.deleteContent) yield* deletePrefix(uploads.raw, `${user.id}/`);
-          }),
-        )
-        .handle("pushSubscribe", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to get notifications.");
-            yield* (yield* getRepo).savePushSubscription(user, payload);
-          }),
-        )
-        .handle("pushUnsubscribe", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to change notifications.");
-            yield* (yield* getRepo).deletePushSubscription(payload.endpoint, user);
+    const deps: ApiDeps<Effect.Services<ReturnType<typeof repoFor>>> = {
+      repo: repoFor,
+      viewer: viewerOf,
+      allowWrite,
+      verifyHuman:
+        turnstileSecret && turnstileSiteKey
+          ? (token, ip) => Effect.promise(() => verifyTurnstile(turnstileSecret, token, ip))
+          : null,
+      broadcast: (room, event) => rooms.getByName(room).broadcast(event).pipe(Effect.ignore),
+      deliverPush,
+      deleteUserFiles: (userId, includeUploads) =>
+        Effect.gen(function* () {
+          yield* deletePrefix(avatars.raw, `${userId}/`);
+          if (includeUploads) yield* deletePrefix(uploads.raw, `${userId}/`);
+        }),
+      config: new ClientConfig({
+        turnstileSiteKey: turnstileSecret && turnstileSiteKey ? turnstileSiteKey : null,
+        vapidPublicKey: vapid?.publicKey ?? null,
+        emailEnabled: mail !== null,
+      }),
+    };
+
+    const api = yield* HttpRouter.toHttpEffect(
+      makeApiLayer(deps).pipe(
+        Layer.provide(apiPlatform),
+        Layer.provide(
+          HttpRouter.cors({
+            allowedOrigins: ["*"],
+            allowedMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allowedHeaders: ["Content-Type", "Accept-Language"],
           }),
         ),
+      ),
     );
 
-    const site = HttpApiBuilder.group(CommunityApi, "site", (h) =>
-      h
-        .handle("config", () =>
-          Effect.succeed(
-            new ClientConfig({
-              turnstileSiteKey: turnstileSecret && turnstileSiteKey ? turnstileSiteKey : null,
-              vapidPublicKey: vapid?.publicKey ?? null,
-              emailEnabled: mail !== null,
-            }),
-          ),
-        )
-        .handle("stats", ({ request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to see stats.");
-            return yield* (yield* getRepo).stats(user);
-          }),
-        ),
-    );
-
-    // Daily: delete uploaded images that no post uses (after a day, so drafts can still use them).
+    // Daily: delete uploaded images no post uses (after a day, so drafts can still use them),
+    // and give every user a handle.
     yield* Cloudflare.Workers.cron("17 3 * * *", () =>
       Effect.gen(function* () {
-        const repo = yield* getRepo;
+        const repo = yield* repoFor("en");
+        yield* repo.ensureHandles();
         const bucket = yield* uploads.raw;
         const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
         for (let round = 0; round < 10; round++) {
@@ -504,7 +254,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
     yield* Cloudflare.Workers.cron("41 6 * * 1", () =>
       Effect.gen(function* () {
         if (!mail) return;
-        const repo = yield* getRepo;
+        const repo = yield* repoFor("en");
         for (const { user, items } of yield* repo.pendingDigests()) {
           const message = renderDigest(user.name, items, siteUrl);
           const sent = yield* Effect.promise(() =>
@@ -515,84 +265,39 @@ export default class Api extends Cloudflare.Worker<Api>()(
       }),
     );
 
-    const notifications = HttpApiBuilder.group(CommunityApi, "notifications", (h) =>
-      h
-        .handle("list", ({ request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to see notifications.");
-            return yield* (yield* getRepo).listNotifications(user);
+    // Weekly (Sunday night): database backup to R2.
+    yield* Cloudflare.Workers.cron("23 2 * * 0", () =>
+      Effect.gen(function* () {
+        const raw = yield* db.raw;
+        const bucket = yield* backups.raw;
+        yield* Effect.promise(() =>
+          backupDatabase(raw as unknown as D1Like, {
+            put: (key, body) => bucket.put(key, body),
+            list: async (prefix) => {
+              const keys: string[] = [];
+              let cursor: string | undefined;
+              do {
+                const page = await bucket.list({ prefix, cursor });
+                keys.push(...page.objects.map((o) => o.key));
+                cursor = page.truncated ? page.cursor : undefined;
+              } while (cursor);
+              return keys;
+            },
+            delete: (keys) => (keys.length ? bucket.delete(keys) : Promise.resolve()),
           }),
-        )
-        .handle("markRead", ({ payload, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to see notifications.");
-            yield* (yield* getRepo).markNotificationsRead(user, payload.ids);
-          }),
-        ),
-    );
-
-    const reports = HttpApiBuilder.group(CommunityApi, "reports", (h) =>
-      h
-        .handle("list", ({ request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to moderate.");
-            return yield* (yield* getRepo).listReports(user);
-          }),
-        )
-        .handle("resolve", ({ params, request }) =>
-          Effect.gen(function* () {
-            const user = yield* actor(request, "Sign in to moderate.");
-            yield* (yield* getRepo).resolveReport(user, params.id);
-          }),
-        ),
-    );
-
-    const search = HttpApiBuilder.group(CommunityApi, "search", (h) =>
-      h.handle("search", ({ query }) =>
-        getRepo.pipe(
-          Effect.flatMap((repo) =>
-            repo.search(query.q, {
-              board: query.board || undefined,
-              authorId: query.author || undefined,
-              solved: query.solved === undefined ? undefined : query.solved === "true",
-            }),
-          ),
-        ),
-      ),
-    );
-
-    const api = yield* HttpRouter.toHttpEffect(
-      HttpApiBuilder.layer(CommunityApi).pipe(
-        Layer.provide([
-          boards,
-          threads,
-          posts,
-          users,
-          notifications,
-          reports,
-          search,
-          account,
-          site,
-        ]),
-        Layer.provide([Etag.layer, HttpPlatformStub, Path.layer]),
-        Layer.provide(
-          HttpRouter.cors({
-            allowedOrigins: ["*"],
-            allowedMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allowedHeaders: ["Content-Type"],
-          }),
-        ),
-      ),
+        );
+      }),
     );
 
     /** `POST /api/profile/avatar` — raw image body; stores it and points the user's image at it. */
     const uploadAvatar = (webRequest: Request) =>
       Effect.gen(function* () {
+        const m = messages(langFrom(webRequest.headers.get("accept-language")));
         const betterAuth = yield* getAuth;
         const session = yield* Effect.promise(() =>
           betterAuth.api.getSession({ headers: webRequest.headers }),
         );
-        if (!session) return json(401, { message: "Sign in to change your picture." });
+        if (!session) return json(401, { message: m("signIn") });
         const image = yield* readImage(webRequest, AVATAR_MAX_BYTES);
         if (!image.ok) return image.response;
 
@@ -617,14 +322,12 @@ export default class Api extends Cloudflare.Worker<Api>()(
     /** `POST /api/uploads` — raw image body for a post; returns its URL. */
     const uploadImage = (webRequest: Request) =>
       Effect.gen(function* () {
+        const lang = langFrom(webRequest.headers.get("accept-language"));
+        const m = messages(lang);
         const user = yield* viewerOf(webRequest.headers);
-        if (!user) return json(401, { message: "Sign in to upload images." });
-        const limited = yield* allowWrite(user).pipe(
-          Effect.as(false),
-          Effect.catchTag("TooManyRequests", () => Effect.succeed(true)),
-        );
-        if (limited) return json(429, { message: "Slow down — try again in a minute." });
-        const repo = yield* getRepo;
+        if (!user) return json(401, { message: m("signIn") });
+        if (!(yield* allowWrite(user))) return json(429, { message: m("slowDown") });
+        const repo = yield* repoFor(lang);
         const banned = yield* repo.ensureCanWrite(user).pipe(
           Effect.as(null),
           Effect.catchTag("Forbidden", (e) => Effect.succeed(e.message)),
@@ -661,19 +364,35 @@ export default class Api extends Cloudflare.Worker<Api>()(
         );
       });
 
-    /** `GET /api/threads/:id/live` — WebSocket for live updates, served by the thread's room. */
-    const live = (request: HttpServerRequest.HttpServerRequest, threadId: string) =>
+    /**
+     * WebSockets for live updates: `/api/threads/:id/live` (anyone) and
+     * `/api/conversations/:id/live` (members only), each served by its room.
+     */
+    const live = (
+      request: HttpServerRequest.HttpServerRequest,
+      kind: "thread" | "dm",
+      id: string,
+    ) =>
       Effect.gen(function* () {
+        const lang = langFrom(request.headers["accept-language"]);
+        const m = messages(lang);
         if (request.headers["upgrade"]?.toLowerCase() !== "websocket") {
-          return json(426, { message: "Expected a WebSocket upgrade." });
+          return json(426, { message: m("websocketExpected") });
         }
-        const repo = yield* getRepo;
-        const exists = yield* repo.findThread(threadId).pipe(
-          Effect.as(true),
-          Effect.catchTag("NotFound", () => Effect.succeed(false)),
-        );
-        if (!exists) return json(404, { message: "Thread not found." });
-        return yield* rooms.getByName(threadId).fetch(request);
+        const repo = yield* repoFor(lang);
+        if (kind === "thread") {
+          const exists = yield* repo.findThread(id).pipe(
+            Effect.as(true),
+            Effect.catchTag("NotFound", () => Effect.succeed(false)),
+          );
+          if (!exists) return json(404, { message: m("threadNotFound") });
+          return yield* rooms.getByName(id).fetch(request);
+        }
+        const user = yield* viewerOf(new Headers(request.headers));
+        if (!user || !(yield* repo.isMember(user, id))) {
+          return json(404, { message: m("conversationNotFound") });
+        }
+        return yield* rooms.getByName(`dm:${id}`).fetch(request);
       });
 
     return {
@@ -700,9 +419,11 @@ export default class Api extends Cloudflare.Worker<Api>()(
         if (pathname.startsWith(UPLOAD_PREFIX) && request.method === "GET") {
           return yield* serveImage(uploads.raw, pathname.slice(UPLOAD_PREFIX.length));
         }
-        const liveMatch = LIVE_PATH.exec(pathname);
-        if (liveMatch && request.method === "GET") {
-          return yield* live(request, decodeURIComponent(liveMatch[1]!));
+        if (request.method === "GET") {
+          const thread = THREAD_LIVE.exec(pathname);
+          if (thread) return yield* live(request, "thread", decodeURIComponent(thread[1]!));
+          const dm = CONVERSATION_LIVE.exec(pathname);
+          if (dm) return yield* live(request, "dm", decodeURIComponent(dm[1]!));
         }
         return yield* api;
       }),

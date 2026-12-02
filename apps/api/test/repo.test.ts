@@ -543,3 +543,222 @@ describe("stats", () => {
     );
   });
 });
+
+describe("handles", () => {
+  test("are unique, derived from names, and changeable", async () => {
+    db.addUser("alice2", "Alice Smith");
+    assert.equal((await run(repo.me(alice))).handle, "AliceSmith");
+    assert.equal((await run(repo.getUser("alice2", null))).user.handle, "AliceSmith2");
+    assert.equal((await run(repo.getUser("@alicesmith2", null))).user.id, "alice2");
+
+    // Mentions reach exactly one person.
+    const thread = await run(
+      repo.createThread(bob, "general", { title: "Hi", body: "@AliceSmith2 hi" }),
+    );
+    assert.equal((await run(repo.listNotifications(alice))).length, 0);
+    assert.ok(thread);
+
+    assert.equal(await failure(repo.updateSettings(bob, { handle: "a b" })), "BadRequest");
+    assert.equal(await failure(repo.updateSettings(bob, { handle: "alicesmith" })), "Conflict");
+    assert.equal((await run(repo.updateSettings(bob, { handle: "@builder" }))).handle, "builder");
+    assert.equal((await run(repo.getUser("@Builder", null))).user.id, "bob");
+  });
+
+  test("non-Latin and short names get usable handles", async () => {
+    db.addUser("jo", "Jö");
+    db.addUser("cn", "李");
+    assert.match((await run(repo.getUser("jo", null))).user.handle, /^[A-Za-z0-9_]{3,30}$/);
+    assert.match((await run(repo.getUser("cn", null))).user.handle, /^user/);
+  });
+});
+
+describe("messages in German", () => {
+  test("follow the repo's language", async () => {
+    const german = makeRepo(db.d1, { adminEmails: new Set(), lang: "de" });
+    const error = await Effect.runPromise(Effect.flip(german.getBoard("nope", null)));
+    assert.equal(error.message, "Board „nope“ nicht gefunden.");
+  });
+});
+
+describe("tags", () => {
+  test("are validated, shown on threads and filter boards and search", async () => {
+    assert.equal(
+      await failure(
+        repo.createThread(alice, "general", { title: "x", body: "y", tags: ["Bad Tag"] }),
+      ),
+      "BadRequest",
+    );
+    const tagged = await run(
+      repo.createThread(alice, "general", {
+        title: "Deploy",
+        body: "widget",
+        tags: ["Deploy", "help", "deploy"],
+      }),
+    );
+    assert.deepEqual(tagged.tags, ["deploy", "help"]);
+    await run(repo.createThread(bob, "general", { title: "Other", body: "widget" }));
+
+    const board = await run(repo.getBoard("general", null, undefined, "deploy"));
+    assert.deepEqual(
+      board.threads.map((t) => t.title),
+      ["Deploy"],
+    );
+    assert.deepEqual(
+      board.tags.map((t) => [t.tag, t.count]),
+      [
+        ["deploy", 1],
+        ["help", 1],
+      ],
+    );
+    assert.equal((await run(repo.search("widget", { tag: "help" }))).length, 1);
+
+    const retagged = await run(repo.updateThread(alice, tagged.id, { tags: ["ops"] }));
+    assert.deepEqual(retagged.tags, ["ops"]);
+    assert.equal(retagged.title, "Deploy");
+  });
+});
+
+describe("polls", () => {
+  test("single and multiple choice, closing", async () => {
+    assert.equal(
+      await failure(
+        repo.createThread(alice, "general", {
+          title: "Q",
+          body: "b",
+          poll: { question: "?", options: ["only one"], multiple: false },
+        }),
+      ),
+      "BadRequest",
+    );
+    const thread = await run(
+      repo.createThread(alice, "general", {
+        title: "Lunch?",
+        body: "Vote!",
+        poll: { question: "Where?", options: ["Pizza", "Sushi", "Pizza"], multiple: false },
+      }),
+    );
+    assert.ok(thread.hasPoll);
+    const poll = (await run(repo.getThread(thread.id, bob))).poll!;
+    assert.deepEqual(
+      poll.options.map((o) => o.label),
+      ["Pizza", "Sushi"],
+    );
+    const [pizza, sushi] = poll.options.map((o) => o.id);
+
+    assert.equal(await failure(repo.vote(bob, thread.id, [pizza!, sushi!])), "BadRequest");
+    assert.equal(await failure(repo.vote(bob, thread.id, ["nope"])), "BadRequest");
+    await run(repo.vote(bob, thread.id, [pizza!]));
+    const after = await run(repo.vote(alice, thread.id, [sushi!]));
+    assert.deepEqual(
+      after.options.map((o) => o.votes),
+      [1, 1],
+    );
+    assert.deepEqual(after.myVotes, [sushi]);
+    assert.equal(after.voters, 2);
+
+    // Changing a vote replaces it.
+    const changed = await run(repo.vote(bob, thread.id, [sushi!]));
+    assert.deepEqual(
+      changed.options.map((o) => o.votes),
+      [0, 2],
+    );
+
+    assert.equal(await failure(repo.closePoll(bob, thread.id, true)), "Forbidden");
+    await run(repo.closePoll(alice, thread.id, true));
+    assert.equal(await failure(repo.vote(bob, thread.id, [pizza!])), "Forbidden");
+  });
+});
+
+describe("revisions and the moderation log", () => {
+  test("edits keep earlier versions; moderator actions are logged", async () => {
+    const thread = await run(repo.createThread(alice, "general", { title: "Hi", body: "v1" }));
+    const post = (await run(repo.getThread(thread.id, null))).posts[0]!;
+    await run(repo.updatePost(alice, post.id, "v2"));
+    await run(repo.updatePost(admin, post.id, "v3"));
+
+    const history = await run(repo.revisions(alice, post.id));
+    assert.deepEqual(
+      history.map((r) => [r.body, r.editorName]),
+      [
+        ["v1", "Alice Smith"],
+        ["v2", "Ada Admin"],
+      ],
+    );
+    assert.equal(await failure(repo.revisions(bob, post.id)), "Forbidden");
+    assert.equal((await run(repo.revisions(admin, post.id))).length, 2);
+
+    await run(repo.moderateThread(admin, thread.id, { pinned: true }));
+    await run(repo.banUser(admin, "bob", { reason: "spam", days: 1 }));
+    assert.equal(await failure(repo.listModLog(alice)), "Forbidden");
+    const log = await run(repo.listModLog(admin));
+    assert.deepEqual(
+      log.map((e) => e.action),
+      ["user.ban", "thread.pin", "post.edit"],
+    );
+    assert.equal(log[0]!.actorName, "Ada Admin");
+    // Alice's own edit is not a moderator action.
+    assert.equal(log.filter((e) => e.action === "post.edit").length, 1);
+  });
+});
+
+describe("private messages", () => {
+  test("conversations, unread counts, blocking", async () => {
+    const sent: string[] = [];
+    const notifying = makeRepo(db.d1, {
+      adminEmails: new Set(),
+      now: () => new Date(Date.UTC(2026, 5, 1) + sent.length * 1000 + Math.random()).toISOString(),
+      onMessage: (e) => sent.push(e.userId),
+    });
+    assert.equal(await failure(notifying.startConversation(alice, "alice", "hi me")), "BadRequest");
+    const page = await run(notifying.startConversation(alice, "bob", "Hi Bob"));
+    assert.equal(page.conversation.other?.id, "bob");
+    assert.deepEqual(
+      page.messages.map((x) => x.body),
+      ["Hi Bob"],
+    );
+    assert.deepEqual(sent, ["bob"]);
+
+    assert.equal((await run(notifying.me(bob))).unreadMessages, 1);
+    assert.equal((await run(notifying.me(alice))).unreadMessages, 0);
+    const list = await run(notifying.listConversations(bob));
+    assert.equal(list[0]!.unread, true);
+    assert.equal(list[0]!.lastMessage, "Hi Bob");
+
+    // Reading clears it; the same pair reuses the conversation.
+    await run(notifying.getConversation(bob, page.conversation.id));
+    assert.equal((await run(notifying.me(bob))).unreadMessages, 0);
+    const again = await run(notifying.startConversation(bob, "alice", "Hey!"));
+    assert.equal(again.conversation.id, page.conversation.id);
+    assert.deepEqual(
+      again.messages.map((x) => x.body),
+      ["Hi Bob", "Hey!"],
+    );
+
+    // Outsiders can't read it.
+    assert.equal(await failure(notifying.getConversation(admin, page.conversation.id)), "NotFound");
+    assert.equal(await run(notifying.isMember(admin, page.conversation.id)), false);
+
+    await run(notifying.setBlocked(bob, "alice", true));
+    assert.equal((await run(notifying.getUser("alice", bob))).blocked, true);
+    assert.equal(
+      await failure(notifying.sendMessage(alice, page.conversation.id, "?")),
+      "Forbidden",
+    );
+    await run(notifying.setBlocked(bob, "alice", false));
+    await run(notifying.sendMessage(alice, page.conversation.id, "ok"));
+  });
+
+  test("pages go back in time", async () => {
+    const page = await run(repo.startConversation(alice, "bob", "m0"));
+    for (let i = 1; i <= 55; i++) await run(repo.sendMessage(alice, page.conversation.id, `m${i}`));
+    const latest = await run(repo.getConversation(bob, page.conversation.id));
+    assert.equal(latest.messages.length, 50);
+    assert.equal(latest.messages.at(-1)!.body, "m55");
+    const older = await run(repo.getConversation(bob, page.conversation.id, latest.nextCursor!));
+    assert.deepEqual(
+      older.messages.map((x) => x.body),
+      ["m0", "m1", "m2", "m3", "m4", "m5"],
+    );
+    assert.equal(older.nextCursor, null);
+  });
+});
