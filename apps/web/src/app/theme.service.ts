@@ -1,41 +1,41 @@
-import { Injectable, signal } from "@angular/core";
+import { Injectable, computed, signal } from "@angular/core";
 
-export type Theme = "system" | "light" | "dark";
-
+export type ThemeChoice = "system" | "light" | "dark";
 const KEY = "theme";
+const media = window.matchMedia("(prefers-color-scheme: light)");
 
-const load = (): Theme => {
-  const stored = localStorage.getItem(KEY);
-  return stored === "light" || stored === "dark" ? stored : "system";
-};
-
-const apply = (theme: Theme) => {
-  if (theme === "system") {
-    document.documentElement.removeAttribute("data-theme");
-  } else {
-    document.documentElement.dataset["theme"] = theme;
-  }
-};
-
-/** Manual light/dark/system theme preference, persisted in localStorage. */
+/** Light/dark theme: follows the system unless the user picked one (saved in localStorage). */
 @Injectable({ providedIn: "root" })
-export class ThemeService {
-  readonly theme = signal<Theme>(load());
+export class Theme {
+  readonly choice = signal<ThemeChoice>(
+    ((): ThemeChoice => {
+      const saved = localStorage.getItem(KEY);
+      return saved === "light" || saved === "dark" ? saved : "system";
+    })(),
+  );
+  readonly #systemLight = signal(media.matches);
+  /** The theme actually shown. */
+  readonly effective = computed(() => {
+    const choice = this.choice();
+    return choice === "system" ? (this.#systemLight() ? "light" : "dark") : choice;
+  });
 
   constructor() {
-    apply(this.theme());
+    media.addEventListener("change", (e) => this.#systemLight.set(e.matches));
   }
 
-  setTheme(theme: Theme) {
-    this.theme.set(theme);
-    if (theme === "system") localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, theme);
-    apply(theme);
+  set(choice: ThemeChoice) {
+    this.choice.set(choice);
+    if (choice === "system") {
+      localStorage.removeItem(KEY);
+      delete document.documentElement.dataset["theme"];
+    } else {
+      localStorage.setItem(KEY, choice);
+      document.documentElement.dataset["theme"] = choice;
+    }
   }
 
-  cycle() {
-    const order: Theme[] = ["system", "light", "dark"];
-    const next = order[(order.indexOf(this.theme()) + 1) % order.length]!;
-    this.setTheme(next);
+  toggle() {
+    this.set(this.effective() === "dark" ? "light" : "dark");
   }
 }

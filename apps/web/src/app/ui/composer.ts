@@ -13,6 +13,7 @@ import { FormsModule } from "@angular/forms";
 import { Api, errorMessage } from "../api.service";
 import { I18n } from "../i18n";
 import type { PublicUser } from "../models";
+import { Icon } from "./icon";
 import { Markdown } from "./markdown";
 
 const MAX_IMAGE_SIDE = 1600;
@@ -45,30 +46,32 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
  */
 @Component({
   selector: "app-composer",
-  imports: [FormsModule, Markdown],
+  imports: [FormsModule, Markdown, Icon],
   template: `
     <div class="composer">
-      <div class="composer-bar" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          class="tab"
-          [class.active]="!preview()"
-          [attr.aria-selected]="!preview()"
-          (click)="preview.set(false)"
-        >
-          {{ t("composer.write") }}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tab"
-          [class.active]="preview()"
-          [attr.aria-selected]="preview()"
-          (click)="preview.set(true)"
-        >
-          {{ t("composer.preview") }}
-        </button>
+      <div class="composer-bar">
+        <div class="composer-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            [class.active]="!preview()"
+            [attr.aria-selected]="!preview()"
+            (click)="preview.set(false)"
+          >
+            {{ t("composer.write") }}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            [class.active]="preview()"
+            [attr.aria-selected]="preview()"
+            (click)="preview.set(true)"
+          >
+            {{ t("composer.preview") }}
+          </button>
+        </div>
         <span class="spacer"></span>
         <label class="tool" [class.disabled]="uploading()">
           <input
@@ -77,6 +80,7 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
             (change)="pickImage($event)"
             [disabled]="uploading()"
           />
+          <app-icon name="image" [size]="16" />
           <span>{{ uploading() ? t("composer.uploading") : t("composer.image") }}</span>
         </label>
       </div>
@@ -123,12 +127,22 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
           }
         </div>
       }
-      <p class="muted hint">
-        @if (restored()) {
-          <span class="tag">{{ t("composer.draft") }}</span>
+      <div class="composer-foot">
+        <span>
+          @if (restored()) {
+            <span class="tag">{{ t("composer.draft") }}</span>
+          }
+          {{ t("composer.hint") }}
+        </span>
+        @if (submitLabel()) {
+          <span class="actions">
+            <span aria-hidden="true">{{ t("composer.sendShortcut") }}</span>
+            <button type="submit" [disabled]="busy() || !value().trim()">
+              {{ submitLabel() }}
+            </button>
+          </span>
         }
-        {{ t("composer.hint") }}
-      </p>
+      </div>
       @if (uploadError()) {
         <p class="error">{{ uploadError() }}</p>
       }
@@ -141,6 +155,9 @@ export class Composer {
   readonly name = input("body");
   readonly rows = input(5);
   readonly label = input(inject(I18n).t("composer.message"));
+  /** When set, the composer shows its own submit button for the surrounding form. */
+  readonly submitLabel = input("");
+  readonly busy = input(false);
   /** When set, unsent text is kept in localStorage under this key. */
   readonly draftKey = input<string>();
   readonly placeholder = input("");
@@ -266,6 +283,12 @@ export class Composer {
   }
 
   protected onKeydown(event: KeyboardEvent) {
+    // Ctrl/⌘ + Enter sends the surrounding form.
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      (event.target as HTMLElement).closest("form")?.requestSubmit();
+      return;
+    }
     const list = this.suggestions();
     if (!list.length) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {

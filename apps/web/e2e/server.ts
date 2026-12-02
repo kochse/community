@@ -1,202 +1,117 @@
-// End-to-end test server: the built SPA plus the API's data layer (repo.ts) over in-memory
-// SQLite. It mirrors the Worker's routes but not its wiring (Better Auth, rate limits, R2,
-// Durable Objects), so sign-in is `GET /api/test/login?as=<user>` and live updates are off.
+// End-to-end test server: the built SPA plus the real HTTP API (api.ts) over in-memory SQLite.
+// Only the Cloudflare glue is replaced: sign-in is `GET /api/test/login?as=<user>` (a cookie
+// instead of Better Auth), uploads live in memory, and live updates and push are off.
 // Run `ng build` first; Playwright starts this via playwright.config.ts.
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
 import { extname } from "node:path";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as HttpRouter from "effect/http/HttpRouter";
+import { apiPlatform, makeApiLayer } from "../../api/src/api.ts";
+import { ClientConfig } from "../../api/src/domain.ts";
 import { renderRss } from "../../api/src/feed.ts";
-import { type Actor, makeRepo, type Repo } from "../../api/src/repo.ts";
+import { type Actor, makeRepo } from "../../api/src/repo.ts";
 import { parseGitHubUrl } from "../../api/src/unfurl.ts";
 import { makeTestDb } from "../../api/test/sqlite-d1.ts";
 
 const PORT = Number(process.env["PORT"] ?? 4321);
 const dist = new URL("../dist/web/browser/", import.meta.url);
 
-let repo: Repo;
+let db: ReturnType<typeof makeTestDb>;
 let users: Record<string, Actor>;
 const uploads = new Map<string, { type: string; body: Buffer }>();
+const repo = (lang: "en" | "de" = "en") =>
+  makeRepo(db.d1, { adminEmails: new Set(["admin@example.com"]), lang });
 
 /** Runs a seeding step; seed data is valid, so failures are bugs. */
 const run = <A, E>(e: Effect.Effect<A, E>) => Effect.runPromise(e as Effect.Effect<A>);
 
 const seed = async () => {
-  const db = makeTestDb();
+  db = makeTestDb();
   users = {
     admin: db.addUser("admin", "Ada Admin", "admin@example.com"),
     alice: db.addUser("alice", "Alice Smith"),
     bob: db.addUser("bob", "Bob Builder"),
   };
-  // Seed data is spread over the last two weeks; new writes happen "now".
-  let clock = Date.now() - 14 * 86_400_000;
-  repo = makeRepo(db.d1, {
-    adminEmails: new Set(["admin@example.com"]),
-    now: () => new Date(clock < Date.now() ? (clock += 3 * 3_600_000) : Date.now()).toISOString(),
-  });
+  const r = repo();
   const { admin, alice, bob } = users as Record<string, Actor>;
   const rules = await run(
-    repo.createThread(admin!, "general", {
+    r.createThread(admin!, "general", {
       title: "Welcome & community rules",
       body: "Be kind. **No spam.**",
     }),
   );
-  await run(repo.moderateThread(admin!, rules.id, { pinned: true }));
+  await run(r.moderateThread(admin!, rules.id, { pinned: true }));
   const help = await run(
-    repo.createThread(alice!, "help", {
+    r.createThread(alice!, "help", {
       title: "How do I deploy to Cloudflare?",
       body: "I ran `pnpm deploy` but get an auth error.",
-      tags: ["cloudflare", "deploy"],
+      tags: ["deploy", "cloudflare"],
     }),
   );
   const answer = await run(
-    repo.createPost(bob!, help.id, "Run the profile setup first, @AliceSmith."),
+    r.createPost(bob!, help.id, "Run the profile setup first, @AliceSmith."),
   );
-  await run(repo.solveThread(alice!, help.id, answer.id));
-  await run(repo.toggleReaction(alice!, answer.id, "👍"));
+  await run(r.solveThread(alice!, help.id, answer.id));
+  await run(r.toggleReaction(alice!, answer.id, "👍"));
   for (let i = 1; i <= 5; i++) {
     await run(
-      repo.createThread(i % 2 ? bob! : alice!, "general", {
+      r.createThread(i % 2 ? bob! : alice!, "general", {
         title: `Topic ${i}`,
         body: `Deploy notes number ${i}.`,
+        tags: i % 2 ? ["notes"] : [],
       }),
     );
   }
-  const show = await run(
-    repo.createThread(bob!, "showcase", { title: "My side project", body: "Look at this!" }),
+  await run(
+    r.createThread(bob!, "general", {
+      title: "Where should we meet?",
+      body: "Vote below.",
+      poll: { question: "Which city?", options: ["Berlin", "Hamburg", "Munich"], multiple: false },
+    }),
   );
-  const spam = await run(repo.createPost(alice!, show.id, "Buy cheap stuff"));
-  await run(repo.reportPost(bob!, spam.id, "Spam"));
+  const show = await run(
+    r.createThread(bob!, "showcase", { title: "My side project", body: "Look at this!" }),
+  );
+  const spam = await run(r.createPost(alice!, show.id, "Buy cheap stuff"));
+  await run(r.reportPost(bob!, spam.id, "Spam"));
+  await run(r.updatePost(alice!, spam.id, "Buy cheap stuff (edited)"));
+  await run(r.startConversation(bob!, "alice", "Hi Alice, thanks for the help!"));
 };
 
-type Handler = (
-  match: RegExpExecArray,
-  body: Record<string, any>,
-  me: Actor | null,
-  url: URL,
-) => Effect.Effect<unknown, unknown>;
+const viewerFrom = (cookie: string | null | undefined) => {
+  const as = /(?:^|; )as=(\w+)/.exec(cookie ?? "")?.[1];
+  const user = as ? users[as] : undefined;
+  if (!user) return null;
+  // Deleted accounts no longer exist.
+  const row = db.sqlite.prepare(`SELECT 1 FROM "user" WHERE id = ?`).get(user.id);
+  return row ? user : null;
+};
 
-const routes: [string, RegExp, Handler][] = [
-  [
-    "GET",
-    /^\/api\/config$/,
-    () =>
-      Effect.succeed({
-        turnstileSiteKey: null,
-        vapidPublicKey: null,
-        emailEnabled: true,
-        githubAuth: true,
-      }),
-  ],
-  ["GET", /^\/api\/boards$/, () => repo.listBoards()],
-  ["PUT", /^\/api\/boards$/, (_m, b, me) => repo.reorderBoards(me!, b["slugs"])],
-  ["POST", /^\/api\/boards$/, (_m, b, me) => repo.createBoard(me!, b as never)],
-  [
-    "GET",
-    /^\/api\/boards\/([^/]+)$/,
-    (m, _b, me, u) =>
-      repo.getBoard(
-        m[1]!,
-        me,
-        u.searchParams.get("cursor") ?? undefined,
-        u.searchParams.get("tag") ?? undefined,
+const { handler } = HttpRouter.toWebHandler(
+  makeApiLayer({
+    repo: (lang, hooks) =>
+      Effect.sync(() =>
+        makeRepo(db.d1, { adminEmails: new Set(["admin@example.com"]), lang, ...hooks }),
       ),
-  ],
-  ["PATCH", /^\/api\/boards\/([^/]+)$/, (m, b, me) => repo.updateBoard(me!, m[1]!, b)],
-  ["DELETE", /^\/api\/boards\/([^/]+)$/, (m, _b, me) => repo.deleteBoard(me!, m[1]!)],
-  [
-    "POST",
-    /^\/api\/boards\/([^/]+)\/threads$/,
-    (m, b, me) => repo.createThread(me!, m[1]!, b as never),
-  ],
-  [
-    "GET",
-    /^\/api\/feed$/,
-    (_m, _b, me, u) =>
-      repo.listFeed(me, {
-        filter: (u.searchParams.get("filter") as "active" | "unsolved" | "following") ?? undefined,
-        tag: u.searchParams.get("tag") ?? undefined,
-        cursor: u.searchParams.get("cursor") ?? undefined,
-      }),
-  ],
-  ["GET", /^\/api\/tags$/, () => repo.listTags()],
-  [
-    "GET",
-    /^\/api\/threads\/([^/]+)$/,
-    (m, _b, me, u) => repo.getThread(m[1]!, me, u.searchParams.get("cursor") ?? undefined),
-  ],
-  ["PATCH", /^\/api\/threads\/([^/]+)$/, (m, b, me) => repo.updateThread(me!, m[1]!, b as never)],
-  ["DELETE", /^\/api\/threads\/([^/]+)$/, (m, _b, me) => repo.deleteThread(me!, m[1]!)],
-  [
-    "PATCH",
-    /^\/api\/threads\/([^/]+)\/moderation$/,
-    (m, b, me) => repo.moderateThread(me!, m[1]!, b),
-  ],
-  [
-    "PUT",
-    /^\/api\/threads\/([^/]+)\/subscription$/,
-    (m, b, me) => repo.setSubscription(me!, m[1]!, b["subscribed"]),
-  ],
-  [
-    "PUT",
-    /^\/api\/threads\/([^/]+)\/solution$/,
-    (m, b, me) => repo.solveThread(me!, m[1]!, b["postId"]),
-  ],
-  [
-    "POST",
-    /^\/api\/threads\/([^/]+)\/posts$/,
-    (m, b, me) => repo.createPost(me!, m[1]!, b["body"]),
-  ],
-  ["GET", /^\/api\/posts\/([^/]+)$/, (m, _b, me) => repo.getPost(m[1]!, me)],
-  ["PATCH", /^\/api\/posts\/([^/]+)$/, (m, b, me) => repo.updatePost(me!, m[1]!, b["body"])],
-  ["DELETE", /^\/api\/posts\/([^/]+)$/, (m, _b, me) => repo.deletePost(me!, m[1]!)],
-  [
-    "POST",
-    /^\/api\/posts\/([^/]+)\/reactions$/,
-    (m, b, me) => repo.toggleReaction(me!, m[1]!, b["emoji"]).pipe(Effect.map((r) => r.reactions)),
-  ],
-  [
-    "POST",
-    /^\/api\/posts\/([^/]+)\/report$/,
-    (m, b, me) => repo.reportPost(me!, m[1]!, b["reason"]),
-  ],
-  ["GET", /^\/api\/me$/, (_m, _b, me) => (me ? repo.me(me) : Effect.succeed(null))],
-  ["PATCH", /^\/api\/me\/settings$/, (_m, b, me) => repo.updateSettings(me!, b)],
-  ["GET", /^\/api\/me\/export$/, (_m, _b, me) => repo.exportAccount(me!)],
-  ["POST", /^\/api\/me\/delete$/, (_m, b, me) => repo.deleteAccount(me!, b["deleteContent"])],
-  ["GET", /^\/api\/users$/, (_m, _b, _me, u) => repo.suggestUsers(u.searchParams.get("q") ?? "")],
-  ["GET", /^\/api\/users\/([^/]+)$/, (m, _b, me) => repo.getUser(decodeURIComponent(m[1]!), me)],
-  ["PUT", /^\/api\/users\/([^/]+)\/role$/, (m, b, me) => repo.setRole(me!, m[1]!, b["role"])],
-  ["PUT", /^\/api\/users\/([^/]+)\/ban$/, (m, b, me) => repo.banUser(me!, m[1]!, b as never)],
-  ["DELETE", /^\/api\/users\/([^/]+)\/ban$/, (m, _b, me) => repo.unbanUser(me!, m[1]!)],
-  ["GET", /^\/api\/notifications$/, (_m, _b, me) => repo.listNotifications(me!)],
-  [
-    "POST",
-    /^\/api\/notifications\/read$/,
-    (_m, b, me) => repo.markNotificationsRead(me!, b["ids"]),
-  ],
-  ["GET", /^\/api\/reports$/, (_m, _b, me) => repo.listReports(me!)],
-  ["POST", /^\/api\/reports\/([^/]+)\/resolve$/, (m, _b, me) => repo.resolveReport(me!, m[1]!)],
-  ["GET", /^\/api\/admin\/stats$/, (_m, _b, me) => repo.stats(me!)],
-  [
-    "GET",
-    /^\/api\/search$/,
-    (_m, _b, _me, u) =>
-      repo.search(u.searchParams.get("q") ?? "", {
-        board: u.searchParams.get("board") ?? undefined,
-        authorId: u.searchParams.get("author") ?? undefined,
-        solved: u.searchParams.has("solved") ? u.searchParams.get("solved") === "true" : undefined,
-        tag: u.searchParams.get("tag") ?? undefined,
-      }),
-  ],
-];
-const STATUS: Record<string, number> = {
-  BadRequest: 400,
-  Unauthorized: 401,
-  Forbidden: 403,
-  NotFound: 404,
-  Conflict: 409,
-};
+    viewer: (headers) => Effect.sync(() => viewerFrom(headers.get("cookie"))),
+    allowWrite: () => Effect.succeed(true),
+    verifyHuman: null,
+    broadcast: () => Effect.void,
+    deliverPush: () => Effect.void,
+    deleteUserFiles: () => Effect.void,
+    config: new ClientConfig({
+      turnstileSiteKey: null,
+      vapidPublicKey: null,
+      emailEnabled: true,
+      githubAuth: true,
+    }),
+  }).pipe(Layer.provide([apiPlatform, FileSystem.layerNoop({})])),
+  { disableLogger: true },
+);
+
 const TYPES: Record<string, string> = {
   ".js": "text/javascript",
   ".css": "text/css",
@@ -218,20 +133,9 @@ createServer(async (req, res) => {
   const url = new URL(req.url!, `http://localhost:${PORT}`);
   const json = (status: number, value: unknown) => {
     res.writeHead(status, { "content-type": "application/json" });
-    res.end(value === undefined ? "" : JSON.stringify(value));
+    res.end(JSON.stringify(value));
   };
-  const cookie = /(?:^|; )as=(\w+)/.exec(req.headers.cookie ?? "")?.[1];
-  // Deleted accounts no longer exist.
-  const me = cookie ? (users[cookie] ?? null) : null;
-  const meExists = me
-    ? await Effect.runPromise(
-        repo.getUser(me.id, null).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        ),
-      )
-    : false;
-  const viewer = meExists ? me : null;
+  const viewer = viewerFrom(req.headers.cookie);
 
   if (url.pathname === "/api/test/reset") {
     await seed();
@@ -239,9 +143,8 @@ createServer(async (req, res) => {
     return json(200, {});
   }
   if (url.pathname === "/api/test/login") {
-    const as = url.searchParams.get("as") ?? "";
     res.writeHead(302, {
-      "set-cookie": `as=${as}; Path=/`,
+      "set-cookie": `as=${url.searchParams.get("as") ?? ""}; Path=/`,
       location: url.searchParams.get("to") ?? "/",
     });
     return res.end();
@@ -257,10 +160,10 @@ createServer(async (req, res) => {
     return res.end("{}");
   }
   if (url.pathname === "/api/uploads" && req.method === "POST") {
-    if (!viewer) return json(401, { message: "Sign in to upload images." });
+    if (!viewer) return json(401, { message: "Please sign in first." });
     const key = `${viewer.id}/${crypto.randomUUID()}`;
     uploads.set(key, { type: req.headers["content-type"] ?? "", body: await readBody(req) });
-    await Effect.runPromise(repo.recordUpload(viewer, key));
+    await run(repo().recordUpload(viewer, key));
     return json(201, { url: `/api/uploads/${key}` });
   }
   if (url.pathname.startsWith("/api/uploads/")) {
@@ -272,7 +175,9 @@ createServer(async (req, res) => {
   if (url.pathname === "/feed.xml" || /^\/b\/([^/]+)\/feed\.xml$/.test(url.pathname)) {
     const slug = /^\/b\/([^/]+)\/feed\.xml$/.exec(url.pathname)?.[1];
     const result = await Effect.runPromise(
-      repo.rssItems(slug).pipe(Effect.orElseSucceed(() => null)),
+      repo()
+        .rssItems(slug)
+        .pipe(Effect.orElseSucceed(() => null)),
     );
     if (!result) {
       res.writeHead(404);
@@ -311,30 +216,18 @@ createServer(async (req, res) => {
       number: parsed.kind === "repo" ? null : parsed.number,
     });
   }
+  if (url.pathname.endsWith("/live")) return json(426, {});
   if (url.pathname.startsWith("/api/")) {
-    const raw = (await readBody(req)).toString();
-    for (const [method, pattern, handler] of routes) {
-      const match = pattern.exec(url.pathname);
-      if (!match || method !== req.method) continue;
-      const publicRead =
-        method === "GET" && !/notifications|reports|admin|\/me\//.test(url.pathname);
-      if (!viewer && !publicRead) return json(401, { message: "Sign in first." });
-      const result = await Effect.runPromise(
-        Effect.result(handler(match, raw ? JSON.parse(raw) : {}, viewer, url)),
-      );
-      if (Reflect.get(result, "_tag") === "Failure") {
-        const failure = Reflect.get(result, "failure") as { message?: string };
-        const tag = String(Reflect.get(failure, "_tag"));
-        return json(STATUS[tag] ?? 500, { message: failure.message });
-      }
-      const success = Reflect.get(result, "success");
-      if (success === undefined) {
-        res.writeHead(204);
-        return res.end();
-      }
-      return json(200, success);
-    }
-    return json(404, { message: "No such route." });
+    const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req);
+    const response = await handler(
+      new Request(url, {
+        method: req.method,
+        headers: req.headers as Record<string, string>,
+        body: body?.length ? body : undefined,
+      }),
+    );
+    res.writeHead(response.status, Object.fromEntries(response.headers));
+    return res.end(Buffer.from(await response.arrayBuffer()));
   }
 
   // Static files, falling back to the SPA's index.html.

@@ -40,6 +40,8 @@ export class Auth {
   readonly #config = httpResource<ClientConfig>(() => "/api/config");
   readonly config = computed(() => (this.#config.hasValue() ? this.#config.value() : null));
 
+  readonly unreadMessages = computed(() => this.me()?.unreadMessages ?? 0);
+
   readonly unreadNotifications = computed(() =>
     this.#me.hasValue() ? (this.#me.value()?.unreadNotifications ?? 0) : 0,
   );

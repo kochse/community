@@ -1,74 +1,98 @@
-import { Component, inject, signal } from "@angular/core";
+import { Component, ElementRef, inject, signal, viewChild } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Router, RouterLink, RouterOutlet } from "@angular/router";
+import { Api } from "./api.service";
 import { Auth } from "./auth.service";
 import { I18n, LANGS, type Lang } from "./i18n";
-import { type Theme, ThemeService } from "./theme.service";
+import { Nav } from "./nav.service";
+import { Theme, type ThemeChoice } from "./theme.service";
 import { Avatar } from "./ui/avatar";
 import { CommandPalette } from "./ui/command-palette";
-
-const isEditable = (el: EventTarget | null) =>
-  el instanceof HTMLElement &&
-  (el.tagName === "INPUT" ||
-    el.tagName === "TEXTAREA" ||
-    el.tagName === "SELECT" ||
-    el.isContentEditable);
+import { Icon } from "./ui/icon";
 
 @Component({
   selector: "app-root",
-  host: { "(document:keydown)": "onKey($event)" },
-  imports: [RouterOutlet, RouterLink, FormsModule, Avatar, CommandPalette],
+  imports: [RouterOutlet, RouterLink, FormsModule, Avatar, Icon, CommandPalette],
+  host: { "(document:keydown)": "shortcut($event)" },
   template: `
+    <a class="sr-only" href="#main">{{ t("app.skip") }}</a>
     <header class="top">
-      <a routerLink="/" class="brand">◆ Community</a>
-      <form class="search" role="search" (ngSubmit)="search()">
-        <input
-          type="search"
-          name="q"
-          [(ngModel)]="query"
-          [placeholder]="t('app.search')"
-          [attr.aria-label]="t('app.search')"
-        />
+      <div class="top-inner">
+        <a routerLink="/" class="brand" [attr.aria-label]="t('app.home')">
+          <span class="brand-mark" aria-hidden="true">&gt;_</span>
+          <span class="brand-text">community</span>
+        </a>
+        <form class="search" role="search" (ngSubmit)="search()">
+          <app-icon name="search" [size]="16" />
+          <label class="sr-only" for="site-search">{{ t("app.search") }}</label>
+          <input
+            #searchBox
+            id="site-search"
+            type="search"
+            name="q"
+            [(ngModel)]="query"
+            [placeholder]="t('app.search')"
+          />
+          <kbd aria-hidden="true">/</kbd>
+        </form>
         <button
           type="button"
           class="kbd-btn"
           [title]="t('app.commandPalette')"
-          [attr.aria-label]="t('app.commandPalette')"
           (click)="paletteOpen.set(true)"
         >
-          ⌘K
+          <span class="sr-only">{{ t("app.commandPalette") }} </span>⌘K
         </button>
-      </form>
-      <div class="account">
-        @if (auth.user(); as user) {
-          @if (auth.isModerator()) {
-            <a routerLink="/mod" class="icon-link" [title]="t('app.moderation')">🛡</a>
-          }
-          <a
-            routerLink="/notifications"
-            class="icon-link bell"
-            [attr.aria-label]="t('app.notifications', { n: auth.unreadNotifications() })"
+        <span class="spacer"></span>
+        <div class="account">
+          <button
+            type="button"
+            class="icon-button"
+            [attr.aria-label]="theme.effective() === 'dark' ? t('app.toLight') : t('app.toDark')"
+            [title]="theme.effective() === 'dark' ? t('app.toLight') : t('app.toDark')"
+            (click)="theme.toggle()"
           >
-            🔔
-            @if (auth.unreadNotifications()) {
-              <span class="badge">{{ auth.unreadNotifications() }}</span>
-            }
-          </a>
-          <a routerLink="/profile" class="account-link">
-            <app-avatar [name]="user.name" [image]="user.image" />
-            <span class="account-name">{{ user.name }}</span>
-          </a>
-          <button type="button" class="link" (click)="auth.signOut()">
-            {{ t("app.signOut") }}
+            <app-icon [name]="theme.effective() === 'dark' ? 'sun' : 'moon'" />
           </button>
-        } @else if (!auth.loading()) {
-          <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
-          @if (auth.config()?.githubAuth) {
-            <button type="button" class="secondary" (click)="auth.signInWithGithub()">
-              {{ t("app.signInGithub") }}
-            </button>
+          @if (auth.user(); as user) {
+            @if (auth.isModerator()) {
+              <a routerLink="/mod" class="icon-button" [attr.aria-label]="t('app.moderation')">
+                <app-icon name="shield" />
+              </a>
+            }
+            <a
+              routerLink="/messages"
+              class="icon-button"
+              [attr.aria-label]="t('app.messages', { n: auth.unreadMessages() })"
+            >
+              <app-icon name="message" />
+              @if (auth.unreadMessages()) {
+                <span class="badge" aria-hidden="true">{{ auth.unreadMessages() }}</span>
+              }
+            </a>
+            <a
+              routerLink="/notifications"
+              class="icon-button"
+              [attr.aria-label]="t('app.notifications', { n: auth.unreadNotifications() })"
+            >
+              <app-icon name="bell" />
+              @if (auth.unreadNotifications()) {
+                <span class="badge" aria-hidden="true">{{ auth.unreadNotifications() }}</span>
+              }
+            </a>
+            <a routerLink="/profile" class="account-link" [title]="t('app.profile')">
+              <app-avatar [name]="user.name" [image]="user.image" />
+              <span class="account-name">{{ user.name }}</span>
+            </a>
+          } @else if (!auth.loading()) {
+            <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+            @if (auth.config()?.githubAuth) {
+              <button type="button" class="secondary" (click)="auth.signInWithGithub()">
+                {{ t("app.signInGithub") }}
+              </button>
+            }
           }
-        }
+        </div>
       </div>
     </header>
     @if (auth.ban(); as ban) {
@@ -76,10 +100,51 @@ const isEditable = (el: EventTarget | null) =>
         {{ t("app.banned", { until: ban.until ? i18n.date(ban.until) : "", reason: ban.reason }) }}
       </p>
     }
-    <main class="container">
-      <router-outlet />
-    </main>
-    <footer class="footer container">
+    <div class="shell">
+      <aside class="sidebar" [attr.aria-label]="t('common.boards')">
+        <p class="sidebar-label" aria-hidden="true">// boards</p>
+        <nav [attr.aria-label]="t('common.boards')">
+          @for (b of boards.value() ?? []; track b.id) {
+            <a
+              [routerLink]="['/b', b.slug]"
+              [class.active]="nav.board() === b.slug"
+              [attr.aria-current]="nav.board() === b.slug ? 'page' : null"
+            >
+              <span># {{ b.slug }}</span>
+              <span class="count">{{ b.threadCount }}</span>
+            </a>
+          }
+        </nav>
+        @if (auth.user()) {
+          <p class="sidebar-label" aria-hidden="true">// {{ t("app.you") }}</p>
+          <nav [attr.aria-label]="t('app.you')">
+            <a routerLink="/notifications"
+              ><span>{{ t("notifications.title") }}</span
+              ><span class="count">{{ auth.unreadNotifications() || "" }}</span></a
+            >
+            <a routerLink="/messages"
+              ><span>{{ t("messages.title") }}</span
+              ><span class="count">{{ auth.unreadMessages() || "" }}</span></a
+            >
+            <a routerLink="/profile"
+              ><span>{{ t("profile.title") }}</span></a
+            >
+          </nav>
+        }
+      </aside>
+      <main id="main" class="content">
+        <router-outlet />
+      </main>
+    </div>
+    <footer class="footer">
+      <label>
+        {{ t("app.theme") }}
+        <select [ngModel]="theme.choice()" (ngModelChange)="setTheme($event)" name="theme">
+          <option value="system">{{ t("app.themeSystem") }}</option>
+          <option value="dark">{{ t("app.themeDark") }}</option>
+          <option value="light">{{ t("app.themeLight") }}</option>
+        </select>
+      </label>
       <label>
         {{ t("app.language") }}
         <select [ngModel]="i18n.lang()" (ngModelChange)="setLang($event)" name="lang">
@@ -88,40 +153,23 @@ const isEditable = (el: EventTarget | null) =>
           }
         </select>
       </label>
-      <label>
-        {{ t("app.theme") }}
-        <select [ngModel]="theme.theme()" (ngModelChange)="setTheme($event)" name="theme">
-          <option value="system">{{ t("app.themeSystem") }}</option>
-          <option value="light">{{ t("app.themeLight") }}</option>
-          <option value="dark">{{ t("app.themeDark") }}</option>
-        </select>
-      </label>
-      <a href="/feed.xml" class="footer-link" target="_blank" rel="noopener">
-        {{ t("app.rss") }}
-      </a>
+      <a href="/feed.xml" class="footer-link" target="_blank" rel="noopener">{{ t("app.rss") }}</a>
     </footer>
-    <app-command-palette [(open)]="paletteOpen" />
+    <app-command-palette [(open)]="paletteOpen" [boards]="boards.value() ?? []" />
   `,
 })
 export class App {
   protected readonly auth = inject(Auth);
   protected readonly i18n = inject(I18n);
-  protected readonly theme = inject(ThemeService);
+  protected readonly theme = inject(Theme);
+  protected readonly nav = inject(Nav);
   protected readonly t = this.i18n.t;
   protected readonly langs = LANGS;
+  protected readonly boards = inject(Api).boards();
   readonly #router = inject(Router);
+  private readonly searchBox = viewChild.required<ElementRef<HTMLInputElement>>("searchBox");
   protected query = "";
   protected readonly paletteOpen = signal(false);
-
-  protected onKey(event: KeyboardEvent) {
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-      event.preventDefault();
-      this.paletteOpen.update((v) => !v);
-    } else if (event.key === "/" && !event.metaKey && !event.ctrlKey && !isEditable(event.target)) {
-      event.preventDefault();
-      this.paletteOpen.set(true);
-    }
-  }
 
   protected search() {
     const q = this.query.trim();
@@ -134,11 +182,25 @@ export class App {
     });
   }
 
+  /** "Cmd/Ctrl+K" opens the command palette; "/" focuses the search box. */
+  protected shortcut(event: KeyboardEvent) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      this.paletteOpen.update((v) => !v);
+      return;
+    }
+    const target = event.target as HTMLElement;
+    if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (target.closest("input, textarea, select, [contenteditable]")) return;
+    event.preventDefault();
+    this.searchBox().nativeElement.focus();
+  }
+
   protected setLang(lang: Lang) {
     this.i18n.setLang(lang);
   }
 
-  protected setTheme(theme: Theme) {
-    this.theme.setTheme(theme);
+  protected setTheme(choice: ThemeChoice) {
+    this.theme.set(choice);
   }
 }

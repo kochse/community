@@ -13,7 +13,7 @@ test.beforeEach(async ({ page, request }) => {
 test("pinned and solved threads are marked, and pages have titles", async ({ page }) => {
   await page.goto("/b/general");
   await expect(page.locator("app-thread-row").first()).toContainText("Welcome & community rules");
-  await expect(page.locator("app-thread-row").first()).toContainText("📌");
+  await expect(page.locator("app-thread-row").first()).toContainText("Pinned");
   await expect(page).toHaveTitle("General · Community");
   await page.goto("/b/help");
   await expect(page.getByText("✓ Solved")).toBeVisible();
@@ -55,9 +55,9 @@ test("replying: mention autocomplete, quoting, drafts, follow", async ({ page })
   await expect(page.locator("#reply textarea")).toHaveValue("");
 
   // Bob is following (he posted); unfollow and follow again.
-  await page.getByRole("button", { name: "🔕 Unfollow" }).click();
-  await page.getByRole("button", { name: "🔔 Follow" }).click();
-  await expect(page.getByRole("button", { name: "🔕 Unfollow" })).toBeVisible();
+  await page.getByRole("button", { name: "Unfollow" }).click();
+  await page.getByRole("button", { name: "Follow" }).click();
+  await expect(page.getByRole("button", { name: "Unfollow" })).toBeVisible();
 
   // Alice was mentioned.
   await login(page, "alice", "/notifications");
@@ -196,14 +196,14 @@ test("code highlighting, copy button, GitHub preview card, tags and permalink", 
 }) => {
   await login(page, "bob", "/b/general");
   await page.getByLabel("Title").fill("TypeScript + GitHub showcase");
-  await page.getByLabel("Tags (comma-separated, up to 5)").fill("typescript, effect");
+  await page.getByLabel("Tags").fill("typescript, effect");
   await page
     .locator("app-composer textarea")
     .fill("```ts\nconst answer: number = 42;\n```\n\nhttps://github.com/kochse/community\n");
   await page.getByRole("button", { name: "Post thread" }).click();
 
-  await expect(page.locator(".thread-tags")).toContainText("#typescript");
-  await expect(page.locator(".thread-tags")).toContainText("#effect");
+  await expect(page.locator(".chips")).toContainText("#typescript");
+  await expect(page.locator(".chips")).toContainText("#effect");
   await expect(page.locator(".code-block .code-lang")).toHaveText("ts");
   await expect(page.locator(".code-block code.hljs .hljs-keyword")).toHaveText("const");
   await page.locator(".code-block .code-copy").click();
@@ -244,9 +244,11 @@ test("home feed tabs, tag filter, RSS feed, command palette and theme switcher",
   // Command palette opens with Ctrl+K and jumps to a board.
   await page.keyboard.press("Control+k");
   await expect(page.locator(".palette")).toBeVisible();
-  await page.locator(".palette-input").fill("help");
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
+  const paletteInput = page.locator(".palette-input");
+  await paletteInput.fill("help");
+  await expect(page.locator(".palette-list li", { hasText: "/b/help" })).toBeVisible();
+  await paletteInput.press("ArrowDown");
+  await paletteInput.press("Enter");
   await expect(page).toHaveURL(/\/b\/help$/);
 
   // Manual theme switcher updates data-theme on <html>.

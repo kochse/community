@@ -13,82 +13,25 @@ import { ActivatedRoute, Router, RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
 import { I18n } from "../i18n";
-import { type Board, type LiveEvent, type Post, REACTION_EMOJI, type Thread } from "../models";
+import {
+  type Board,
+  type LiveEvent,
+  type Poll,
+  type Post,
+  REACTION_EMOJI,
+  type Revision,
+  type Thread,
+} from "../models";
+import { Nav } from "../nav.service";
+import { connectLive } from "../ui/live";
+import { parseTags } from "../ui/tags";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "../ui/avatar";
 import { Composer } from "../ui/composer";
+import { Icon } from "../ui/icon";
 import { Markdown } from "../ui/markdown";
 import { pageTitle } from "../ui/title";
 import { Turnstile } from "../ui/turnstile";
-
-/**
- * Keeps a WebSocket to the thread's live room open, reconnecting with backoff, and calls
- * `onEvent` for each event. `onReconnect` runs after a dropped connection comes back, since
- * events may have been missed meanwhile.
- */
-function connectLive(
-  threadId: string,
-  onEvent: (event: LiveEvent) => void,
-  onReconnect: () => void,
-  onStatus: (connected: boolean) => void,
-): () => void {
-  let socket: WebSocket | undefined;
-  let ping: ReturnType<typeof setInterval> | undefined;
-  let retry: ReturnType<typeof setTimeout> | undefined;
-  let attempts = 0;
-  let closed = false;
-
-  const open = () => {
-    const scheme = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${scheme}://${location.host}/api/threads/${threadId}/live`);
-    socket = ws;
-    ws.addEventListener("open", () => {
-      onStatus(true);
-      if (attempts > 0) onReconnect();
-      attempts = 0;
-      ping = setInterval(() => ws.send("ping"), 30_000);
-    });
-    ws.addEventListener("message", (message) => {
-      if (message.data === "pong") return;
-      try {
-        onEvent(JSON.parse(message.data as string) as LiveEvent);
-      } catch {
-        // ignore malformed events
-      }
-    });
-    ws.addEventListener("close", () => {
-      clearInterval(ping);
-      onStatus(false);
-      if (closed) return;
-      const delay = Math.min(30_000, 1000 * 2 ** attempts++);
-      retry = setTimeout(open, delay);
-    });
-  };
-  open();
-
-  return () => {
-    closed = true;
-    clearTimeout(retry);
-    clearInterval(ping);
-    socket?.close();
-  };
-}
-
-const parseTags = (raw: string) =>
-  [
-    ...new Set(
-      raw
-        .split(/[,\s]+/)
-        .map((s) =>
-          s
-            .trim()
-            .toLowerCase()
-            .replace(/^#/, "")
-            .replace(/[^a-z0-9-]/g, ""),
-        )
-        .filter((s) => /^[a-z0-9][a-z0-9-]{0,29}$/.test(s)),
-    ),
-  ].slice(0, 5);
 
 const isEditable = (el: EventTarget | null) =>
   el instanceof HTMLElement &&
@@ -104,38 +47,29 @@ const isEditable = (el: EventTarget | null) =>
     "(document:keydown.escape)": "closePickers()",
     "(document:keydown)": "onKey($event)",
   },
-  imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, Composer, Markdown, Turnstile],
+  imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, Composer, Markdown, Turnstile, Icon],
   template: `
     @if (loadError()) {
-      <nav class="crumbs">
-        <a routerLink="/">{{ t("common.boards") }}</a>
-      </nav>
+      <nav class="crumbs"><a routerLink="/">boards</a></nav>
       <p class="error">{{ loadError() }}</p>
     } @else if (!thread()) {
       <p class="muted">{{ t("common.loading") }}</p>
     } @else {
       @let th = thread()!;
-      <nav class="crumbs">
-        <a routerLink="/">{{ t("common.boards") }}</a> /
-        <a [routerLink]="['/b', board()!.slug]">{{ board()!.name }}</a>
+      <nav class="crumbs" [attr.aria-label]="t('common.boards')">
+        <a [routerLink]="['/b', board()!.slug]">{{ board()!.slug }}</a> / thread
       </nav>
 
       @if (editingTitle()) {
         <form class="form title-form" (ngSubmit)="saveTitle()">
-          <input
-            name="title"
-            [(ngModel)]="titleDraft"
-            required
-            maxlength="200"
-            [attr.aria-label]="t('board.threadTitle')"
-          />
-          <input
-            name="tags"
-            [(ngModel)]="tagsDraft"
-            maxlength="160"
-            [placeholder]="t('board.tagsPlaceholder')"
-            [attr.aria-label]="t('board.tags')"
-          />
+          <label
+            >{{ t("board.threadTitle") }}
+            <input name="title" [(ngModel)]="titleDraft" required maxlength="200" />
+          </label>
+          <label
+            >{{ t("tags.label") }}
+            <input name="tags" [(ngModel)]="tagsDraft" [placeholder]="t('tags.placeholder')" />
+          </label>
           <div class="actions">
             <button type="submit" [disabled]="!titleDraft.trim()">{{ t("common.save") }}</button>
             <button type="button" class="secondary" (click)="editingTitle.set(false)">
@@ -144,80 +78,137 @@ const isEditable = (el: EventTarget | null) =>
           </div>
         </form>
       } @else {
-        <h1>
-          @if (th.pinned) {
-            <span [title]="t('row.pinned')">📌</span>
-          }
-          @if (th.locked) {
-            <span [title]="t('row.locked')">🔒</span>
-          }
-          {{ th.title }}
-          @if (th.solvedPostId) {
-            <span class="tag solved">{{ t("row.solved") }}</span>
-          }
-        </h1>
-        @if (th.tags.length) {
-          <div class="thread-tags">
-            @for (tag of th.tags; track tag) {
-              <a class="tag topic" [routerLink]="['/']" [queryParams]="{ tab: 'active', tag }">
-                #{{ tag }}
-              </a>
+        <div class="thread-head">
+          <h1>{{ th.title }}</h1>
+          <div class="actions">
+            @if (auth.user()) {
+              <button
+                type="button"
+                class="secondary"
+                [title]="t('thread.followHint')"
+                [attr.aria-pressed]="th.subscribed"
+                (click)="toggleFollow()"
+              >
+                {{ th.subscribed ? t("thread.unfollow") : t("thread.follow") }}
+              </button>
             }
           </div>
-        }
+        </div>
       }
 
-      <div class="thread-tools">
+      <div class="chips">
         @if (firstUnreadId(); as unreadId) {
-          <a [routerLink]="[]" [fragment]="'p-' + unreadId" (click)="jumpTo(unreadId)">
-            {{ t("thread.jumpToUnread") }}
-          </a>
+          <a
+            class="chip"
+            [routerLink]="[]"
+            [fragment]="'p-' + unreadId"
+            (click)="jumpTo(unreadId)"
+            >{{ t("thread.jumpToUnread") }}</a
+          >
         }
         @if (th.solvedPostId) {
           <a
+            class="chip solved"
             [routerLink]="[]"
             [fragment]="'p-' + th.solvedPostId"
             (click)="jumpTo(th.solvedPostId)"
+            >✓ {{ t("thread.solvedJump") }}</a
           >
-            {{ t("thread.jumpToAnswer") }}
-          </a>
         }
-        @if (auth.user()) {
-          <button
-            type="button"
-            class="link"
-            [title]="t('thread.followHint')"
-            [attr.aria-pressed]="th.subscribed"
-            (click)="toggleFollow()"
-          >
-            {{ th.subscribed ? t("thread.following") : t("thread.follow") }}
-          </button>
+        @if (th.pinned) {
+          <span class="chip"><app-icon name="pin" [size]="13" /> {{ t("row.pinned") }}</span>
         }
-        @if (canManage(th.authorId)) {
-          <button type="button" class="link" (click)="startTitleEdit()">
-            {{ t("thread.editTitle") }}
-          </button>
-          <button type="button" class="link danger" (click)="deleteThread()">
-            {{ t("thread.delete") }}
-          </button>
+        @if (th.locked) {
+          <span class="chip"><app-icon name="lock" [size]="13" /> {{ t("row.locked") }}</span>
         }
-        @if (auth.isModerator()) {
-          <button type="button" class="link" (click)="moderate({ pinned: !th.pinned })">
-            {{ th.pinned ? t("thread.unpin") : t("thread.pin") }}
-          </button>
-          <button type="button" class="link" (click)="moderate({ locked: !th.locked })">
-            {{ th.locked ? t("thread.unlock") : t("thread.lock") }}
-          </button>
+        <span class="chip">{{ t("common.posts", { n: th.postCount }) }}</span>
+        @for (tag of th.tags; track tag) {
+          <a class="tag" [routerLink]="['/b', board()!.slug]" [queryParams]="{ tag }">#{{ tag }}</a>
         }
         <span
-          class="live"
+          class="chip live"
           [class.on]="live()"
           [title]="live() ? t('thread.liveHint') : t('thread.reconnecting')"
-          >● {{ live() ? t("thread.live") : t("thread.offline") }}</span
+          ><span class="live-dot" aria-hidden="true"></span>
+          {{ live() ? t("thread.live") : t("thread.offline") }}</span
         >
       </div>
+
+      @if (canManage(th.authorId) || auth.isModerator()) {
+        <div class="actions thread-tools">
+          @if (canManage(th.authorId)) {
+            <button type="button" class="link" (click)="startTitleEdit()">
+              {{ t("thread.editTitle") }}
+            </button>
+            <button type="button" class="link danger" (click)="deleteThread()">
+              {{ t("thread.delete") }}
+            </button>
+          }
+          @if (auth.isModerator()) {
+            <button type="button" class="link" (click)="moderate({ pinned: !th.pinned })">
+              {{ th.pinned ? t("thread.unpin") : t("thread.pin") }}
+            </button>
+            <button type="button" class="link" (click)="moderate({ locked: !th.locked })">
+              {{ th.locked ? t("thread.unlock") : t("thread.lock") }}
+            </button>
+          }
+        </div>
+      }
       @if (actionError()) {
-        <p class="error">{{ actionError() }}</p>
+        <p class="error" role="alert">{{ actionError() }}</p>
+      }
+
+      @if (poll(); as pl) {
+        <section class="card" [attr.aria-label]="t('poll.title')">
+          <h2>{{ pl.question }}</h2>
+          <form class="poll" (ngSubmit)="submitVote()">
+            @for (o of pl.options; track o.id) {
+              <label class="poll-option" [class.mine]="pl.myVotes.includes(o.id)">
+                @if (showResults()) {
+                  <span class="poll-fill" [style.width.%]="share(o.votes)"></span>
+                }
+                @if (!pl.closed && auth.user()) {
+                  <input
+                    [type]="pl.multiple ? 'checkbox' : 'radio'"
+                    name="poll"
+                    [checked]="choice().includes(o.id)"
+                    (change)="pick(o.id, $any($event.target).checked)"
+                  />
+                }
+                <span>{{ o.label }}</span>
+                @if (showResults()) {
+                  <span class="poll-count">{{ share(o.votes) }}% · {{ o.votes }}</span>
+                }
+              </label>
+            }
+            <div class="actions">
+              @if (!pl.closed && auth.user()) {
+                <button type="submit" [disabled]="busy()">
+                  {{ pl.myVotes.length ? t("poll.change") : t("poll.vote") }}
+                </button>
+                @if (pl.myVotes.length) {
+                  <button type="button" class="link" (click)="retractVote()">
+                    {{ t("poll.retract") }}
+                  </button>
+                }
+              }
+              <span class="muted">
+                {{ t("poll.voters", { n: pl.voters }) }}
+                @if (pl.multiple) {
+                  · {{ t("poll.multiple") }}
+                }
+                @if (pl.closed) {
+                  · {{ t("poll.closed") }}
+                }
+              </span>
+              @if (canManage(th.authorId)) {
+                <button type="button" class="link" (click)="togglePoll(!pl.closed)">
+                  {{ pl.closed ? t("poll.reopen") : t("poll.close") }}
+                </button>
+              }
+            </div>
+          </form>
+        </section>
       }
 
       <ol class="posts">
@@ -229,152 +220,189 @@ const isEditable = (el: EventTarget | null) =>
             [class.answer]="p.id === th.solvedPostId"
             [class.focused]="focusedIndex() === i"
           >
-            <header class="muted post-header">
-              <app-avatar [name]="p.author" [image]="p.authorImage" />
-              <span class="post-meta">
-                @if (p.authorId) {
-                  <a [routerLink]="['/u', p.authorId]"
-                    ><strong>{{ p.author }}</strong></a
-                  >
-                } @else {
-                  <strong>{{ p.author }}</strong>
-                }
-                · {{ p.createdAt | timeAgo }}
-                @if (p.editedAt) {
-                  · <span [title]="p.editedAt | timeAgo">{{ t("thread.edited") }}</span>
-                }
-                ·
-                <button
-                  type="button"
-                  class="link permalink"
-                  [title]="t('thread.copyLink')"
-                  (click)="copyPermalink(p.id)"
-                >
-                  {{ copiedPostId() === p.id ? t("thread.copied") : "#" + (i + 1) }}
-                </button>
-                @if (isNew(p)) {
-                  <span class="tag new">{{ t("thread.new") }}</span>
-                }
-                @if (p.id === th.solvedPostId) {
-                  <span class="tag solved">{{ t("thread.answer") }}</span>
-                }
-              </span>
-            </header>
-
-            @if (editingId() === p.id) {
-              <form class="form" (ngSubmit)="saveEdit(p)">
-                <app-composer [(value)]="editDraft" name="edit" />
-                <div class="actions">
-                  <button type="submit" [disabled]="!editDraft().trim()">
-                    {{ t("common.save") }}
-                  </button>
-                  <button type="button" class="secondary" (click)="editingId.set(null)">
-                    {{ t("common.cancel") }}
-                  </button>
-                </div>
-              </form>
-            } @else {
-              <app-markdown class="body" [text]="p.body" />
+            @if (p.id === th.solvedPostId) {
+              <div class="answer-bar">✓ {{ t("thread.markedAnswer") }}</div>
             }
+            <div class="post-body">
+              <header class="post-header">
+                <app-avatar [name]="p.author" [image]="p.authorImage" />
+                <span class="post-meta">
+                  @if (p.authorId) {
+                    <a class="author" [routerLink]="['/u', p.authorId]">{{ p.author }}</a>
+                  } @else {
+                    <span class="author">{{ p.author }}</span>
+                  }
+                  <span class="when"
+                    >{{ p.createdAt | timeAgo }} ·
+                    <button
+                      type="button"
+                      class="link permalink"
+                      [title]="t('thread.copyLink')"
+                      (click)="copyPermalink(p.id)"
+                    >
+                      {{ copiedPostId() === p.id ? t("thread.copied") : "#" + (i + 1) }}
+                    </button></span
+                  >
+                  @if (p.editedAt) {
+                    @if (canManage(p.authorId)) {
+                      <button
+                        type="button"
+                        class="link"
+                        [attr.aria-expanded]="historyFor() === p.id"
+                        (click)="toggleHistory(p)"
+                      >
+                        {{ t("thread.edited") }}
+                      </button>
+                    } @else {
+                      <span class="when" [title]="p.editedAt | timeAgo">{{
+                        t("thread.edited")
+                      }}</span>
+                    }
+                  }
+                  @if (isNew(p)) {
+                    <span class="tag new">{{ t("thread.new") }}</span>
+                  }
+                </span>
+              </header>
 
-            <footer class="post-footer">
-              <div class="reactions">
-                @for (r of p.reactions; track r.emoji) {
-                  <button
-                    type="button"
-                    class="reaction"
-                    [class.mine]="r.mine"
-                    [disabled]="!auth.user()"
-                    [attr.aria-pressed]="r.mine"
-                    (click)="react(p, r.emoji)"
-                  >
-                    {{ r.emoji }} {{ r.count }}
-                  </button>
-                }
-                @if (auth.user()) {
-                  <details class="reaction-picker">
-                    <summary [attr.aria-label]="t('thread.addReaction')">☺︎+</summary>
-                    <div class="picker">
-                      @for (e of emoji; track e) {
-                        <button
-                          type="button"
-                          class="reaction"
-                          (click)="react(p, e); closePicker($event)"
-                        >
-                          {{ e }}
-                        </button>
-                      }
+              @if (editingId() === p.id) {
+                <form class="form" (ngSubmit)="saveEdit(p)">
+                  <app-composer [(value)]="editDraft" name="edit" />
+                  <div class="actions">
+                    <button type="submit" [disabled]="!editDraft().trim()">
+                      {{ t("common.save") }}
+                    </button>
+                    <button type="button" class="secondary" (click)="editingId.set(null)">
+                      {{ t("common.cancel") }}
+                    </button>
+                  </div>
+                </form>
+              } @else {
+                <app-markdown class="body" [text]="p.body" />
+              }
+
+              @if (historyFor() === p.id) {
+                <div class="revisions">
+                  @for (r of history(); track r.replacedAt) {
+                    <div>
+                      <div class="revision-head">
+                        {{
+                          t("thread.replaced", {
+                            when: (r.replacedAt | timeAgo),
+                            by: r.editorName ?? "?",
+                          })
+                        }}
+                      </div>
+                      <app-markdown [text]="r.body" />
                     </div>
-                  </details>
-                }
-              </div>
-              <div class="post-actions">
-                @if (i > 0 && canManage(th.authorId)) {
-                  <button
-                    type="button"
-                    class="link"
-                    (click)="solve(p.id === th.solvedPostId ? null : p.id)"
-                  >
-                    {{
-                      p.id === th.solvedPostId ? t("thread.unmarkAnswer") : t("thread.markAnswer")
-                    }}
-                  </button>
-                }
-                @if (canReply()) {
-                  <button type="button" class="link" (click)="quote(p)">
-                    {{ t("thread.quote") }}
-                  </button>
-                }
-                @if (canManage(p.authorId) && editingId() !== p.id) {
-                  <button type="button" class="link" (click)="startEdit(p)">
-                    {{ t("common.edit") }}
-                  </button>
-                  @if (i > 0) {
-                    <button type="button" class="link danger" (click)="deletePost(p)">
-                      {{ t("common.delete") }}
+                  } @empty {
+                    <p class="muted">{{ t("common.loading") }}</p>
+                  }
+                </div>
+              }
+
+              <footer class="post-footer">
+                <div class="reactions">
+                  @for (r of p.reactions; track r.emoji) {
+                    <button
+                      type="button"
+                      class="reaction"
+                      [class.mine]="r.mine"
+                      [disabled]="!auth.user()"
+                      [attr.aria-pressed]="r.mine"
+                      (click)="react(p, r.emoji)"
+                    >
+                      {{ r.emoji }} {{ r.count }}
                     </button>
                   }
-                }
-                @if (auth.user() && p.authorId !== auth.user()!.id) {
-                  <button type="button" class="link" (click)="report(p)">
-                    {{ t("thread.report") }}
-                  </button>
-                }
-              </div>
-            </footer>
+                  @if (auth.user()) {
+                    <details class="reaction-picker">
+                      <summary [attr.aria-label]="t('thread.addReaction')">+</summary>
+                      <div class="picker">
+                        @for (e of emoji; track e) {
+                          <button
+                            type="button"
+                            class="reaction"
+                            (click)="react(p, e); closePicker($event)"
+                          >
+                            {{ e }}
+                          </button>
+                        }
+                      </div>
+                    </details>
+                  }
+                </div>
+                <div class="post-actions">
+                  @if (i > 0 && canManage(th.authorId)) {
+                    <button
+                      type="button"
+                      class="link"
+                      (click)="solve(p.id === th.solvedPostId ? null : p.id)"
+                    >
+                      {{
+                        p.id === th.solvedPostId ? t("thread.unmarkAnswer") : t("thread.markAnswer")
+                      }}
+                    </button>
+                  }
+                  @if (canReply()) {
+                    <button type="button" class="link" (click)="quote(p)">
+                      {{ t("thread.quote") }}
+                    </button>
+                  }
+                  @if (canManage(p.authorId) && editingId() !== p.id) {
+                    <button type="button" class="link" (click)="startEdit(p)">
+                      {{ t("common.edit") }}
+                    </button>
+                    @if (i > 0) {
+                      <button type="button" class="link danger" (click)="deletePost(p)">
+                        {{ t("common.delete") }}
+                      </button>
+                    }
+                  }
+                  @if (auth.user() && p.authorId !== auth.user()!.id) {
+                    <button type="button" class="link" (click)="report(p)">
+                      {{ t("thread.report") }}
+                    </button>
+                  }
+                </div>
+              </footer>
+            </div>
           </li>
         }
       </ol>
 
       @if (nextCursor()) {
-        <button type="button" class="secondary" (click)="loadMore()" [disabled]="loadingMore()">
-          {{ loadingMore() ? t("common.loading") : t("thread.loadMore") }}
-        </button>
+        <p>
+          <button type="button" class="secondary" (click)="loadMore()" [disabled]="loadingMore()">
+            {{ loadingMore() ? t("common.loading") : t("thread.loadMore") }}
+          </button>
+        </p>
       }
 
-      <section class="card" id="reply">
-        <h2>{{ t("thread.reply") }}</h2>
+      <section id="reply" class="reply" aria-labelledby="reply-title">
+        <h2 id="reply-title" class="sr-only">{{ t("thread.reply") }}</h2>
         @if (th.locked && !auth.isModerator()) {
-          <p class="muted">{{ t("thread.locked") }}</p>
+          <p class="muted card">{{ t("thread.locked") }}</p>
         } @else if (auth.user()) {
           <form (ngSubmit)="reply()" class="form">
-            <app-composer #replyComposer [(value)]="body" [rows]="4" [draftKey]="'reply:' + id()" />
+            <app-composer
+              #replyComposer
+              [(value)]="body"
+              [rows]="4"
+              [draftKey]="'reply:' + id()"
+              [submitLabel]="t('thread.postReply')"
+              [busy]="busy() || (auth.needsVerification() && !token())"
+            />
             @if (auth.needsVerification()) {
               <p class="muted">{{ t("composer.verify") }}</p>
               <app-turnstile [siteKey]="auth.config()!.turnstileSiteKey!" [(token)]="token" />
             }
             @if (error()) {
-              <p class="error">{{ error() }}</p>
+              <p class="error" role="alert">{{ error() }}</p>
             }
-            <button
-              type="submit"
-              [disabled]="busy() || !body().trim() || (auth.needsVerification() && !token())"
-            >
-              {{ t("thread.postReply") }}
-            </button>
           </form>
         } @else {
-          <p class="muted">
+          <p class="muted card">
             <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
             @if (auth.config()?.githubAuth) {
               <button type="button" class="secondary" (click)="auth.signInWithGithub()">
@@ -399,6 +427,12 @@ export class ThreadPage {
 
   protected readonly board = signal<Board | null>(null);
   protected readonly thread = signal<Thread | null>(null);
+  protected readonly poll = signal<Poll | null>(null);
+  /** The viewer's selection in the poll form. */
+  protected readonly choice = signal<string[]>([]);
+  protected readonly historyFor = signal<string | null>(null);
+  protected readonly history = signal<Revision[]>([]);
+  readonly #nav = inject(Nav);
   protected readonly posts = signal<Post[]>([]);
   protected readonly nextCursor = signal<string | null>(null);
   /** When the viewer last read this thread, before this visit. */
@@ -407,8 +441,6 @@ export class ThreadPage {
   protected readonly loadingMore = signal(false);
   protected readonly actionError = signal("");
   protected readonly live = signal(false);
-  protected readonly copiedPostId = signal<string | null>(null);
-  protected readonly focusedIndex = signal(-1);
 
   protected readonly body = signal("");
   protected readonly token = signal("");
@@ -422,6 +454,8 @@ export class ThreadPage {
   protected readonly editingTitle = signal(false);
   protected titleDraft = "";
   protected tagsDraft = "";
+  protected readonly copiedPostId = signal<string | null>(null);
+  protected readonly focusedIndex = signal(-1);
 
   readonly #userId = computed(() => this.auth.user()?.id ?? null);
   protected readonly firstUnreadId = computed(() => {
@@ -431,6 +465,35 @@ export class ThreadPage {
     return this.posts().find((p) => p.createdAt > seen && p.authorId !== uid)?.id ?? null;
   });
 
+  protected copyPermalink(postId: string) {
+    const url = `${location.origin}/t/${encodeURIComponent(this.id())}#p-${postId}`;
+    void navigator.clipboard?.writeText(url).catch(() => {});
+    void this.#router.navigate([], { fragment: `p-${postId}`, replaceUrl: true });
+    this.copiedPostId.set(postId);
+    setTimeout(() => {
+      if (this.copiedPostId() === postId) this.copiedPostId.set(null);
+    }, 1500);
+  }
+
+  protected onKey(event: KeyboardEvent) {
+    if (event.metaKey || event.ctrlKey || event.altKey || isEditable(event.target)) return;
+    const list = this.posts();
+    if (!list.length) return;
+    if (event.key === "j") {
+      const next = Math.min(list.length - 1, this.focusedIndex() + 1);
+      this.focusedIndex.set(next);
+      this.jumpTo(list[next]!.id);
+    } else if (event.key === "k") {
+      const prev = Math.max(0, this.focusedIndex() <= 0 ? 0 : this.focusedIndex() - 1);
+      this.focusedIndex.set(prev);
+      this.jumpTo(list[prev]!.id);
+    } else if (event.key === "r" && this.canReply()) {
+      event.preventDefault();
+      document.getElementById("reply")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      this.replyComposer()?.focus();
+    }
+  }
+
   constructor() {
     pageTitle(() => this.thread()?.title);
     effect((onCleanup) => {
@@ -438,7 +501,7 @@ export class ThreadPage {
       this.#userId(); // reload on sign-in/out: reactions and read state are per user
       untracked(() => void this.#load(id));
       const disconnect = connectLive(
-        id,
+        `/api/threads/${id}/live`,
         (event) => void this.#onLive(event),
         () => void this.#refresh(),
         (connected) => this.live.set(connected),
@@ -452,7 +515,9 @@ export class ThreadPage {
     try {
       const page = await this.#api.thread(id);
       this.board.set(page.board);
+      this.#nav.board.set(page.board.slug);
       this.thread.set(page.thread);
+      this.#setPoll(page.poll);
       this.lastReadAt.set(page.thread.lastReadAt);
       this.posts.set(page.posts);
       this.nextCursor.set(page.nextCursor);
@@ -508,6 +573,7 @@ export class ThreadPage {
         case "thread": {
           const page = await this.#api.thread(this.id());
           this.thread.set(page.thread);
+          this.poll.set(page.poll);
           break;
         }
         case "thread-deleted":
@@ -680,38 +746,53 @@ export class ThreadPage {
     );
   }
 
-  protected copyPermalink(postId: string) {
-    const url = `${location.origin}/t/${encodeURIComponent(this.id())}#p-${postId}`;
-    void navigator.clipboard?.writeText(url).catch(() => {});
-    void this.#router.navigate([], { fragment: `p-${postId}`, replaceUrl: true });
-    this.copiedPostId.set(postId);
-    setTimeout(() => {
-      if (this.copiedPostId() === postId) this.copiedPostId.set(null);
-    }, 1500);
+  #setPoll(poll: Poll | null) {
+    this.poll.set(poll);
+    this.choice.set(poll?.myVotes ?? []);
   }
 
-  protected onKey(event: KeyboardEvent) {
-    if (event.metaKey || event.ctrlKey || event.altKey || isEditable(event.target)) return;
-    const list = this.posts();
-    if (!list.length) return;
-    if (event.key === "j") {
-      const next = Math.min(list.length - 1, this.focusedIndex() + 1);
-      this.focusedIndex.set(next);
-      this.jumpTo(list[next]!.id);
-    } else if (event.key === "k") {
-      const prev = Math.max(0, this.focusedIndex() <= 0 ? 0 : this.focusedIndex() - 1);
-      this.focusedIndex.set(prev);
-      this.jumpTo(list[prev]!.id);
-    } else if (event.key === "r" && this.canReply()) {
-      event.preventDefault();
-      document.getElementById("reply")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      this.replyComposer()?.focus();
-    }
+  /** Results show once you voted, the poll closed, or you can't vote. */
+  protected showResults() {
+    const poll = this.poll();
+    return !!poll && (poll.closed || poll.myVotes.length > 0 || !this.auth.user());
+  }
+
+  protected share(votes: number) {
+    const total = this.poll()?.options.reduce((n, o) => n + o.votes, 0) ?? 0;
+    return total ? Math.round((votes / total) * 100) : 0;
+  }
+
+  protected pick(optionId: string, checked: boolean) {
+    const poll = this.poll();
+    if (!poll) return;
+    if (!poll.multiple) return this.choice.set(checked ? [optionId] : []);
+    this.choice.update((ids) =>
+      checked ? [...new Set([...ids, optionId])] : ids.filter((id) => id !== optionId),
+    );
+  }
+
+  protected submitVote() {
+    return this.#act(async () => this.#setPoll(await this.#api.vote(this.id(), this.choice())));
+  }
+
+  protected retractVote() {
+    return this.#act(async () => this.#setPoll(await this.#api.vote(this.id(), [])));
+  }
+
+  protected togglePoll(closed: boolean) {
+    return this.#act(async () => this.#setPoll(await this.#api.closePoll(this.id(), closed)));
+  }
+
+  protected toggleHistory(post: Post) {
+    if (this.historyFor() === post.id) return this.historyFor.set(null);
+    this.history.set([]);
+    this.historyFor.set(post.id);
+    return this.#act(async () => this.history.set(await this.#api.revisions(post.id)));
   }
 
   protected startTitleEdit() {
-    this.titleDraft = this.thread()!.title;
     this.tagsDraft = this.thread()!.tags.join(", ");
+    this.titleDraft = this.thread()!.title;
     this.editingTitle.set(true);
   }
 

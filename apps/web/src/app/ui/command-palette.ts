@@ -4,16 +4,17 @@ import {
   effect,
   ElementRef,
   inject,
+  input,
   model,
   signal,
   viewChild,
 } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Router } from "@angular/router";
-import { Api } from "../api.service";
 import { Auth } from "../auth.service";
 import { I18n } from "../i18n";
-import { ThemeService } from "../theme.service";
+import type { Board } from "../models";
+import { Theme } from "../theme.service";
 
 interface PaletteItem {
   id: string;
@@ -70,18 +71,16 @@ interface PaletteItem {
   `,
 })
 export class CommandPalette {
-  readonly #api = inject(Api);
   readonly #auth = inject(Auth);
   readonly #router = inject(Router);
-  readonly #theme = inject(ThemeService);
+  readonly #theme = inject(Theme);
   protected readonly t = inject(I18n).t;
 
   readonly open = model(false);
+  readonly boards = input<Board[]>([]);
   protected readonly query = signal("");
   protected readonly selected = signal(0);
   private readonly inputEl = viewChild<ElementRef<HTMLInputElement>>("inputEl");
-
-  readonly #boards = this.#api.boards();
 
   protected readonly items = computed<PaletteItem[]>(() => {
     const q = this.query().trim();
@@ -98,7 +97,7 @@ export class CommandPalette {
       });
     }
 
-    for (const b of this.#boards.value() ?? []) {
+    for (const b of this.boards()) {
       if (!ql || b.name.toLowerCase().includes(ql) || b.slug.toLowerCase().includes(ql)) {
         list.push({
           id: `board:${b.slug}`,
@@ -128,9 +127,9 @@ export class CommandPalette {
       {
         id: "action:theme",
         label: this.t("palette.toggleTheme"),
-        hint: this.#theme.theme(),
+        hint: this.#theme.choice(),
         group: "actions",
-        run: () => this.#theme.cycle(),
+        run: () => this.#theme.toggle(),
       },
     ];
     if (this.#auth.user()) {

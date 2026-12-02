@@ -1,11 +1,12 @@
 import { Component, inject, input, signal } from "@angular/core";
 import { FormsModule } from "@angular/forms";
-import { RouterLink } from "@angular/router";
+import { Router, RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
 import { I18n } from "../i18n";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "../ui/avatar";
+import { Composer } from "../ui/composer";
 import { ThreadRow } from "../ui/thread-row";
 import { pageTitle } from "../ui/title";
 
@@ -13,10 +14,10 @@ const BAN_LENGTHS = [1, 7, 30];
 
 @Component({
   selector: "app-user-page",
-  imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, ThreadRow],
+  imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, ThreadRow, Composer],
   template: `
     <nav class="crumbs">
-      <a routerLink="/">{{ t("common.boards") }}</a>
+      <a routerLink="/">boards</a>
     </nav>
 
     @if (profile.isLoading() && !profile.hasValue()) {
@@ -51,7 +52,31 @@ const BAN_LENGTHS = [1, 7, 30];
       </header>
 
       @if (error()) {
-        <p class="error">{{ error() }}</p>
+        <p class="error" role="alert">{{ error() }}</p>
+      }
+
+      @if (auth.user() && auth.user()!.id !== p.user.id) {
+        <section class="card" aria-labelledby="dm-title">
+          <div class="page-head">
+            <h2 id="dm-title">{{ t("messages.writeTo", { name: p.user.name }) }}</h2>
+            <button type="button" class="link" (click)="toggleBlock(p.user.id, !p.blocked)">
+              {{ p.blocked ? t("user.unblock") : t("user.block") }}
+            </button>
+          </div>
+          @if (p.blocked) {
+            <p class="muted">{{ t("user.blockedHint") }}</p>
+          } @else {
+            <form class="form" (ngSubmit)="message(p.user.id)">
+              <app-composer
+                [(value)]="dm"
+                [rows]="3"
+                [label]="t('messages.write')"
+                [submitLabel]="t('messages.send')"
+                [busy]="busy()"
+              />
+            </form>
+          }
+        </section>
       }
 
       @if (auth.isAdmin() && p.user.role !== "admin") {
@@ -148,6 +173,8 @@ export class UserPage {
   protected readonly error = signal("");
   protected readonly banLengths = BAN_LENGTHS;
   protected banReason = "";
+  protected readonly dm = signal("");
+  readonly #router = inject(Router);
   protected banDays: number | null = 7;
 
   constructor() {
@@ -180,6 +207,24 @@ export class UserPage {
       await this.#api.ban(userId, { reason: this.banReason.trim(), days: this.banDays });
       this.banReason = "";
     });
+  }
+
+  protected toggleBlock(userId: string, blocked: boolean) {
+    return this.#act(() => this.#api.block(userId, blocked));
+  }
+
+  protected async message(userId: string) {
+    this.busy.set(true);
+    this.error.set("");
+    try {
+      const page = await this.#api.startConversation(userId, this.dm().trim());
+      this.dm.set("");
+      await this.#router.navigate(["/messages", page.conversation.id]);
+    } catch (err) {
+      this.error.set(errorMessage(err));
+    } finally {
+      this.busy.set(false);
+    }
   }
 
   protected unban(userId: string) {

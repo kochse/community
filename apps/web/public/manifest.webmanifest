@@ -3,8 +3,8 @@
   "short_name": "Community",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f6f7f9",
-  "theme_color": "#4f46e5",
+  "background_color": "#0e1116",
+  "theme_color": "#0b0d12",
   "icons": [
     { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
   ]

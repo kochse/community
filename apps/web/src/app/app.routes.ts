@@ -17,6 +17,14 @@ export const routes: Routes = [
     path: "search",
     loadComponent: () => import("./pages/search.page").then((m) => m.SearchPage),
   },
+  {
+    path: "messages",
+    loadComponent: () => import("./pages/messages.page").then((m) => m.MessagesPage),
+  },
+  {
+    path: "messages/:id",
+    loadComponent: () => import("./pages/conversation.page").then((m) => m.ConversationPage),
+  },
   { path: "admin", loadComponent: () => import("./pages/admin.page").then((m) => m.AdminPage) },
   { path: "mod", loadComponent: () => import("./pages/mod.page").then((m) => m.ModPage) },
   { path: "**", redirectTo: "" },
