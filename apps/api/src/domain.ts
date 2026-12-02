@@ -40,6 +40,8 @@ export class Thread extends Schema.Class<Thread>("Thread")({
   solvedPostId: Schema.NullOr(Schema.String),
   /** When the signed-in viewer last read this thread; `null` if never (or signed out). */
   lastReadAt: Schema.NullOr(Schema.String),
+  /** Whether the signed-in viewer gets notified about new posts. */
+  subscribed: Schema.Boolean,
 }) {}
 
 export class Reaction extends Schema.Class<Reaction>("Reaction")({
@@ -91,6 +93,12 @@ export class PostRef extends Schema.Class<PostRef>("PostRef")({
   createdAt: Schema.String,
 }) {}
 
+export class Ban extends Schema.Class<Ban>("Ban")({
+  reason: Schema.String,
+  /** `null` means permanent. */
+  until: Schema.NullOr(Schema.String),
+}) {}
+
 export class Me extends Schema.Class<Me>("Me")({
   id: Schema.String,
   name: Schema.String,
@@ -98,6 +106,32 @@ export class Me extends Schema.Class<Me>("Me")({
   image: Schema.NullOr(Schema.String),
   role: Role,
   unreadNotifications: Schema.Number,
+  postCount: Schema.Number,
+  ban: Schema.NullOr(Ban),
+  emailDigest: Schema.Boolean,
+}) {}
+
+/** Public settings the SPA needs; optional integrations are `null` when not configured. */
+export class ClientConfig extends Schema.Class<ClientConfig>("ClientConfig")({
+  turnstileSiteKey: Schema.NullOr(Schema.String),
+  vapidPublicKey: Schema.NullOr(Schema.String),
+  emailEnabled: Schema.Boolean,
+}) {}
+
+export class DayCount extends Schema.Class<DayCount>("DayCount")({
+  day: Schema.String,
+  posts: Schema.Number,
+}) {}
+
+export class Stats extends Schema.Class<Stats>("Stats")({
+  users: Schema.Number,
+  threads: Schema.Number,
+  posts: Schema.Number,
+  activeUsers7d: Schema.Number,
+  newUsers7d: Schema.Number,
+  openReports: Schema.Number,
+  /** The last 30 days, oldest first, including days without posts. */
+  postsPerDay: Schema.Array(DayCount),
 }) {}
 
 export class PublicUser extends Schema.Class<PublicUser>("PublicUser")({
@@ -111,6 +145,8 @@ export class PublicUser extends Schema.Class<PublicUser>("PublicUser")({
 
 export class UserProfile extends Schema.Class<UserProfile>("UserProfile")({
   user: PublicUser,
+  /** Only shown to moderators. */
+  ban: Schema.NullOr(Ban),
   threadCount: Schema.Number,
   postCount: Schema.Number,
   threads: Schema.Array(Thread),
@@ -194,6 +230,30 @@ export class BoardsGroup extends HttpApiGroup.make("boards")
       success: Board,
       error: [Conflict, Unauthorized, Forbidden],
     }),
+  )
+  .add(
+    HttpApiEndpoint.patch("update", "/api/boards/:slug", {
+      params: Schema.Struct({ slug: Schema.String }),
+      payload: Schema.Struct({
+        name: Schema.optional(Name),
+        description: Schema.optional(Schema.String),
+      }),
+      success: Board,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("delete", "/api/boards/:slug", {
+      params: Schema.Struct({ slug: Schema.String }),
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.put("reorder", "/api/boards", {
+      payload: Schema.Struct({ slugs: Schema.Array(Schema.String) }),
+      success: Schema.Array(Board),
+      error: [BadRequest, Unauthorized, Forbidden],
+    }),
   ) {}
 
 export class ThreadsGroup extends HttpApiGroup.make("threads")
@@ -208,9 +268,13 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
   .add(
     HttpApiEndpoint.post("create", "/api/boards/:slug/threads", {
       params: Schema.Struct({ slug: Schema.String }),
-      payload: Schema.Struct({ title: Title, body: Body }),
+      payload: Schema.Struct({
+        title: Title,
+        body: Body,
+        turnstileToken: Schema.optional(Schema.String),
+      }),
       success: Thread,
-      error: [NotFound, Unauthorized, TooManyRequests],
+      error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
     }),
   )
   .add(
@@ -239,6 +303,14 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
     }),
   )
   .add(
+    HttpApiEndpoint.put("subscribe", "/api/threads/:id/subscription", {
+      params: IdParam,
+      payload: Schema.Struct({ subscribed: Schema.Boolean }),
+      success: Thread,
+      error: [NotFound, Unauthorized],
+    }),
+  )
+  .add(
     HttpApiEndpoint.put("solve", "/api/threads/:id/solution", {
       params: IdParam,
       payload: Schema.Struct({ postId: Schema.NullOr(Schema.String) }),
@@ -251,7 +323,7 @@ export class PostsGroup extends HttpApiGroup.make("posts")
   .add(
     HttpApiEndpoint.post("create", "/api/threads/:id/posts", {
       params: IdParam,
-      payload: Schema.Struct({ body: Body }),
+      payload: Schema.Struct({ body: Body, turnstileToken: Schema.optional(Schema.String) }),
       success: Post,
       error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
     }),
@@ -282,14 +354,14 @@ export class PostsGroup extends HttpApiGroup.make("posts")
       params: IdParam,
       payload: Schema.Struct({ emoji: Emoji }),
       success: Schema.Array(Reaction),
-      error: [NotFound, Unauthorized, TooManyRequests],
+      error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
     }),
   )
   .add(
     HttpApiEndpoint.post("report", "/api/posts/:id/report", {
       params: IdParam,
       payload: Schema.Struct({ reason: Reason }),
-      error: [NotFound, Unauthorized, TooManyRequests],
+      error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
     }),
   ) {}
 
@@ -314,6 +386,70 @@ export class UsersGroup extends HttpApiGroup.make("users")
       payload: Schema.Struct({ role: Schema.Literals(["member", "moderator"]) }),
       success: PublicUser,
       error: [NotFound, BadRequest, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.put("ban", "/api/users/:id/ban", {
+      params: IdParam,
+      payload: Schema.Struct({
+        reason: Reason,
+        /** Ban length in days; `null` for permanent. */
+        days: Schema.NullOr(Schema.Number.check(Schema.isGreaterThan(0))),
+      }),
+      success: Ban,
+      error: [NotFound, BadRequest, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("unban", "/api/users/:id/ban", {
+      params: IdParam,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.patch("settings", "/api/me/settings", {
+      payload: Schema.Struct({ emailDigest: Schema.optional(Schema.Boolean) }),
+      success: Me,
+      error: Unauthorized,
+    }),
+  ) {}
+
+export class AccountGroup extends HttpApiGroup.make("account")
+  .add(
+    HttpApiEndpoint.get("export", "/api/me/export", {
+      success: Schema.Unknown,
+      error: Unauthorized,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("delete", "/api/me/delete", {
+      payload: Schema.Struct({ deleteContent: Schema.Boolean, confirm: Schema.Literal("DELETE") }),
+      error: Unauthorized,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("pushSubscribe", "/api/push/subscriptions", {
+      payload: Schema.Struct({
+        endpoint: Schema.String,
+        p256dh: Schema.String,
+        auth: Schema.String,
+      }),
+      error: [Unauthorized, BadRequest],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("pushUnsubscribe", "/api/push/subscriptions/remove", {
+      payload: Schema.Struct({ endpoint: Schema.String }),
+      error: Unauthorized,
+    }),
+  ) {}
+
+export class SiteGroup extends HttpApiGroup.make("site")
+  .add(HttpApiEndpoint.get("config", "/api/config", { success: ClientConfig }))
+  .add(
+    HttpApiEndpoint.get("stats", "/api/admin/stats", {
+      success: Stats,
+      error: [Unauthorized, Forbidden],
     }),
   ) {}
 
@@ -347,7 +483,12 @@ export class ReportsGroup extends HttpApiGroup.make("reports")
 
 export class SearchGroup extends HttpApiGroup.make("search").add(
   HttpApiEndpoint.get("search", "/api/search", {
-    query: Schema.Struct({ q: Schema.String }),
+    query: Schema.Struct({
+      q: Schema.String,
+      board: Schema.optional(Schema.String),
+      author: Schema.optional(Schema.String),
+      solved: Schema.optional(Schema.Literals(["true", "false"])),
+    }),
     success: Schema.Array(PostRef),
   }),
 ) {}
@@ -359,4 +500,6 @@ export class CommunityApi extends HttpApi.make("CommunityApi")
   .add(UsersGroup)
   .add(NotificationsGroup)
   .add(ReportsGroup)
-  .add(SearchGroup) {}
+  .add(SearchGroup)
+  .add(AccountGroup)
+  .add(SiteGroup) {}

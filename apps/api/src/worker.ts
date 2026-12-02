@@ -12,9 +12,12 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Redacted from "effect/Redacted";
 import { type Auth, makeAuth } from "./auth.ts";
 import { Database } from "./database.ts";
-import { CommunityApi, TooManyRequests } from "./domain.ts";
+import { ClientConfig, CommunityApi, Forbidden, TooManyRequests } from "./domain.ts";
 import { type LiveEvent, ThreadRoom } from "./live.ts";
-import { type Actor, type D1Like, makeRepo, requireActor } from "./repo.ts";
+import { renderDigest, sendMail } from "./mail.ts";
+import { type Actor, type D1Like, makeRepo, type NotifyEvent, requireActor } from "./repo.ts";
+import { verifyTurnstile } from "./turnstile.ts";
+import { sendPush, type VapidKeys } from "./webpush.ts";
 import { Avatars, Uploads } from "./storage.ts";
 
 const HttpPlatformStub = Layer.succeed(HttpPlatform.HttpPlatform, {
@@ -35,6 +38,11 @@ const AVATAR_PREFIX = "/api/avatars/";
 const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
 const UPLOAD_PREFIX = "/api/uploads/";
 const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
+/** An optional setting: empty when not configured. */
+const optional = (name: string) => Config.String(name).pipe(Config.withDefault(""));
+/** fetch with a 5 s timeout, for best-effort calls. */
+const timedFetch: typeof fetch = (input, init) =>
+  fetch(input, { ...init, signal: AbortSignal.timeout(5000) });
 const LIVE_PATH = /^\/api\/threads\/([^/]+)\/live$/;
 
 type ImageUpload =
@@ -89,6 +97,24 @@ export default class Api extends Cloudflare.Worker<Api>()(
         .map((e) => e.trim().toLowerCase())
         .filter(Boolean),
     );
+    // Optional integrations: each is off unless its settings are present.
+    const siteUrl = (yield* optional("SITE_URL")).replace(/\/$/, "") || "https://community.cagx.de";
+    const turnstileSiteKey = yield* optional("TURNSTILE_SITE_KEY");
+    const turnstileSecret = yield* optional("TURNSTILE_SECRET_KEY");
+    const vapidPublicKey = yield* optional("VAPID_PUBLIC_KEY");
+    const vapidPrivateKey = yield* optional("VAPID_PRIVATE_KEY");
+    const vapidSubject = yield* optional("VAPID_SUBJECT");
+    const resendApiKey = yield* optional("RESEND_API_KEY");
+    const mailFrom = yield* optional("MAIL_FROM");
+    const vapid: VapidKeys | null =
+      vapidPublicKey && vapidPrivateKey
+        ? {
+            publicKey: vapidPublicKey,
+            privateKey: vapidPrivateKey,
+            subject: vapidSubject || `mailto:noreply@${new URL(siteUrl).hostname}`,
+          }
+        : null;
+    const mail = resendApiKey && mailFrom ? { apiKey: resendApiKey, from: mailFrom } : null;
 
     let authInstance: Auth | undefined;
     const getAuth = db.raw.pipe(
@@ -106,6 +132,70 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const getRepo = db.raw.pipe(
       Effect.map((raw) => makeRepo(raw as unknown as D1Like, { adminEmails: admins })),
     );
+
+    /** A repo that collects the notifications it creates into `events`. */
+    const getNotifyingRepo = (events: NotifyEvent[]) =>
+      db.raw.pipe(
+        Effect.map((raw) =>
+          makeRepo(raw as unknown as D1Like, {
+            adminEmails: admins,
+            onNotify: (e) => events.push(...e),
+          }),
+        ),
+      );
+
+    /** Sends web pushes for new notifications. Best effort, bounded by a timeout. */
+    const deliverPush = (events: readonly NotifyEvent[]) =>
+      Effect.gen(function* () {
+        if (!vapid || events.length === 0) return;
+        const repo = yield* getRepo;
+        const subs = yield* repo.pushSubscriptionsFor([...new Set(events.map((e) => e.userId))]);
+        const gone = yield* Effect.promise(() =>
+          Promise.all(
+            subs.flatMap((sub) =>
+              events
+                .filter((e) => e.userId === sub.user_id)
+                .map(async (e) => {
+                  const result = await sendPush(
+                    sub,
+                    {
+                      title:
+                        e.kind === "mention"
+                          ? `${e.actorName} mentioned you`
+                          : `${e.actorName} replied`,
+                      body: e.threadTitle,
+                      url: `/t/${e.threadId}#p-${e.postId}`,
+                      tag: `thread-${e.threadId}`,
+                    },
+                    vapid,
+                    timedFetch,
+                  ).catch(() => "failed" as const);
+                  return result === "gone" ? sub.endpoint : null;
+                }),
+            ),
+          ),
+        );
+        for (const endpoint of new Set(gone)) {
+          if (endpoint) yield* repo.deletePushSubscription(endpoint);
+        }
+      });
+
+    /** New members (no posts yet) must pass Turnstile, when it's configured. */
+    const requireHuman = (
+      user: Actor,
+      token: string | undefined,
+      request: HttpServerRequest.HttpServerRequest,
+    ) =>
+      Effect.gen(function* () {
+        if (!turnstileSecret) return;
+        if ((yield* (yield* getRepo).postCountOf(user.id)) > 0) return;
+        const ip = request.headers["cf-connecting-ip"];
+        if (!(yield* Effect.promise(() => verifyTurnstile(turnstileSecret, token, ip)))) {
+          return yield* Effect.fail(
+            new Forbidden({ message: "Please complete the verification before your first post." }),
+          );
+        }
+      });
 
     /** The signed-in user, if any. */
     const viewerOf = (headers: Headers) =>
@@ -148,6 +238,24 @@ export default class Api extends Cloudflare.Worker<Api>()(
             const user = yield* actor(request, "Sign in to create a board.");
             return yield* (yield* getRepo).createBoard(user, payload);
           }),
+        )
+        .handle("update", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to edit boards.");
+            return yield* (yield* getRepo).updateBoard(user, params.slug, payload);
+          }),
+        )
+        .handle("delete", ({ params, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to delete boards.");
+            yield* (yield* getRepo).deleteBoard(user, params.slug);
+          }),
+        )
+        .handle("reorder", ({ payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to reorder boards.");
+            return yield* (yield* getRepo).reorderBoards(user, payload.slugs);
+          }),
         ),
     );
 
@@ -163,7 +271,15 @@ export default class Api extends Cloudflare.Worker<Api>()(
           Effect.gen(function* () {
             const user = yield* actor(request);
             yield* allowWrite(user);
-            return yield* (yield* getRepo).createThread(user, params.slug, payload);
+            yield* requireHuman(user, payload.turnstileToken, request);
+            const events: NotifyEvent[] = [];
+            const thread = yield* (yield* getNotifyingRepo(events)).createThread(
+              user,
+              params.slug,
+              payload,
+            );
+            yield* deliverPush(events);
+            return thread;
           }),
         )
         .handle("update", ({ params, payload, request }) =>
@@ -189,6 +305,12 @@ export default class Api extends Cloudflare.Worker<Api>()(
             return thread;
           }),
         )
+        .handle("subscribe", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to follow threads.");
+            return yield* (yield* getRepo).setSubscription(user, params.id, payload.subscribed);
+          }),
+        )
         .handle("solve", ({ params, payload, request }) =>
           Effect.gen(function* () {
             const user = yield* actor(request, "Sign in to mark an answer.");
@@ -205,8 +327,15 @@ export default class Api extends Cloudflare.Worker<Api>()(
           Effect.gen(function* () {
             const user = yield* actor(request);
             yield* allowWrite(user);
-            const post = yield* (yield* getRepo).createPost(user, params.id, payload.body);
+            yield* requireHuman(user, payload.turnstileToken, request);
+            const events: NotifyEvent[] = [];
+            const post = yield* (yield* getNotifyingRepo(events)).createPost(
+              user,
+              params.id,
+              payload.body,
+            );
             yield* broadcast(post.threadId, { type: "post", postId: post.id });
+            yield* deliverPush(events);
             return post;
           }),
         )
@@ -271,7 +400,119 @@ export default class Api extends Cloudflare.Worker<Api>()(
             const user = yield* actor(request, "Sign in to change roles.");
             return yield* (yield* getRepo).setRole(user, params.id, payload.role);
           }),
+        )
+        .handle("ban", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to moderate.");
+            return yield* (yield* getRepo).banUser(user, params.id, payload);
+          }),
+        )
+        .handle("unban", ({ params, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to moderate.");
+            yield* (yield* getRepo).unbanUser(user, params.id);
+          }),
+        )
+        .handle("settings", ({ payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to change settings.");
+            return yield* (yield* getRepo).updateSettings(user, payload);
+          }),
         ),
+    );
+
+    /** Deletes every object under `prefix` in a bucket. */
+    const deletePrefix = (bucketRaw: typeof avatars.raw, prefix: string) =>
+      Effect.gen(function* () {
+        const bucket = yield* bucketRaw;
+        yield* Effect.promise(async () => {
+          let cursor: string | undefined;
+          do {
+            const page = await bucket.list({ prefix, cursor });
+            if (page.objects.length) await bucket.delete(page.objects.map((o) => o.key));
+            cursor = page.truncated ? page.cursor : undefined;
+          } while (cursor);
+        });
+      });
+
+    const account = HttpApiBuilder.group(CommunityApi, "account", (h) =>
+      h
+        .handle("export", ({ request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to export your data.");
+            return yield* (yield* getRepo).exportAccount(user);
+          }),
+        )
+        .handle("delete", ({ payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to delete your account.");
+            yield* (yield* getRepo).deleteAccount(user, payload.deleteContent);
+            yield* deletePrefix(avatars.raw, `${user.id}/`);
+            // Images in kept posts stay; with the content gone, so are they.
+            if (payload.deleteContent) yield* deletePrefix(uploads.raw, `${user.id}/`);
+          }),
+        )
+        .handle("pushSubscribe", ({ payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to get notifications.");
+            yield* (yield* getRepo).savePushSubscription(user, payload);
+          }),
+        )
+        .handle("pushUnsubscribe", ({ payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to change notifications.");
+            yield* (yield* getRepo).deletePushSubscription(payload.endpoint, user);
+          }),
+        ),
+    );
+
+    const site = HttpApiBuilder.group(CommunityApi, "site", (h) =>
+      h
+        .handle("config", () =>
+          Effect.succeed(
+            new ClientConfig({
+              turnstileSiteKey: turnstileSecret && turnstileSiteKey ? turnstileSiteKey : null,
+              vapidPublicKey: vapid?.publicKey ?? null,
+              emailEnabled: mail !== null,
+            }),
+          ),
+        )
+        .handle("stats", ({ request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to see stats.");
+            return yield* (yield* getRepo).stats(user);
+          }),
+        ),
+    );
+
+    // Daily: delete uploaded images that no post uses (after a day, so drafts can still use them).
+    yield* Cloudflare.Workers.cron("17 3 * * *", () =>
+      Effect.gen(function* () {
+        const repo = yield* getRepo;
+        const bucket = yield* uploads.raw;
+        const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+        for (let round = 0; round < 10; round++) {
+          const keys = yield* repo.orphanedUploads(dayAgo);
+          if (keys.length === 0) break;
+          yield* Effect.promise(() => bucket.delete(keys));
+          yield* repo.forgetUploads(keys);
+        }
+      }),
+    );
+
+    // Weekly (Monday morning): email digests of unread notifications, for users who opted in.
+    yield* Cloudflare.Workers.cron("41 6 * * 1", () =>
+      Effect.gen(function* () {
+        if (!mail) return;
+        const repo = yield* getRepo;
+        for (const { user, items } of yield* repo.pendingDigests()) {
+          const message = renderDigest(user.name, items, siteUrl);
+          const sent = yield* Effect.promise(() =>
+            sendMail(mail, { to: user.email, ...message }).catch(() => false),
+          );
+          if (sent) yield* repo.markDigestSent(user.id);
+        }
+      }),
     );
 
     const notifications = HttpApiBuilder.group(CommunityApi, "notifications", (h) =>
@@ -308,13 +549,31 @@ export default class Api extends Cloudflare.Worker<Api>()(
 
     const search = HttpApiBuilder.group(CommunityApi, "search", (h) =>
       h.handle("search", ({ query }) =>
-        getRepo.pipe(Effect.flatMap((repo) => repo.search(query.q))),
+        getRepo.pipe(
+          Effect.flatMap((repo) =>
+            repo.search(query.q, {
+              board: query.board || undefined,
+              authorId: query.author || undefined,
+              solved: query.solved === undefined ? undefined : query.solved === "true",
+            }),
+          ),
+        ),
       ),
     );
 
     const api = yield* HttpRouter.toHttpEffect(
       HttpApiBuilder.layer(CommunityApi).pipe(
-        Layer.provide([boards, threads, posts, users, notifications, reports, search]),
+        Layer.provide([
+          boards,
+          threads,
+          posts,
+          users,
+          notifications,
+          reports,
+          search,
+          account,
+          site,
+        ]),
         Layer.provide([Etag.layer, HttpPlatformStub, Path.layer]),
         Layer.provide(
           HttpRouter.cors({
@@ -365,6 +624,12 @@ export default class Api extends Cloudflare.Worker<Api>()(
           Effect.catchTag("TooManyRequests", () => Effect.succeed(true)),
         );
         if (limited) return json(429, { message: "Slow down — try again in a minute." });
+        const repo = yield* getRepo;
+        const banned = yield* repo.ensureCanWrite(user).pipe(
+          Effect.as(null),
+          Effect.catchTag("Forbidden", (e) => Effect.succeed(e.message)),
+        );
+        if (banned) return json(403, { message: banned });
         const image = yield* readImage(webRequest, UPLOAD_MAX_BYTES);
         if (!image.ok) return image.response;
 
@@ -373,6 +638,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
         yield* Effect.promise(() =>
           bucket.put(key, image.body, { httpMetadata: { contentType: image.contentType } }),
         );
+        yield* repo.recordUpload(user, key);
         return json(201, { url: `${UPLOAD_PREFIX}${key}` });
       });
 
@@ -447,6 +713,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
         Cloudflare.D1.QueryDatabaseBinding,
         Cloudflare.R2.ReadWriteBucketBinding,
         Cloudflare.RateLimitBinding,
+        Cloudflare.Workers.CronEventSourceLive,
       ),
     ),
   ),
