@@ -142,10 +142,10 @@ const base64UrlToBytes = (text: string) => {
           } @else {
             <ul class="list passkey-list">
               @for (pk of passkeys(); track pk.id) {
-                <li class="setting">
-                  <span>
+                <li class="row">
+                  <span class="actions">
                     <strong>{{ pk.name || t("passkeys.defaultName") }}</strong>
-                    <span class="badge">
+                    <span class="badge-chip">
                       {{ pk.backedUp ? t("passkeys.synced") : t("passkeys.device") }}
                     </span>
                   </span>
