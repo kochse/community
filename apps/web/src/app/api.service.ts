@@ -1,8 +1,12 @@
 import { HttpClient, HttpErrorResponse, httpResource } from "@angular/common/http";
 import { Injectable, inject, type Signal } from "@angular/core";
 import { firstValueFrom } from "rxjs";
+import { t } from "./i18n";
 import type {
+  Ban,
   Board,
+  ClientConfig,
+  Me,
   BoardWithThreads,
   Notification,
   Post,
@@ -10,6 +14,7 @@ import type {
   PublicUser,
   Reaction,
   Report,
+  Stats,
   Thread,
   ThreadWithPosts,
   UserProfile,
@@ -46,10 +51,72 @@ export class Api {
     return this.#get<PublicUser[]>(`/api/users`, { params: { q } });
   }
 
-  search(q: Signal<string>) {
-    return httpResource<PostRef[]>(() =>
-      q().trim() ? { url: `/api/search`, params: { q: q() } } : undefined,
+  search(filters: Signal<{ q: string; board?: string; author?: string; solved?: boolean }>) {
+    return httpResource<PostRef[]>(() => {
+      const f = filters();
+      if (!f.q.trim()) return undefined;
+      const params: Record<string, string> = { q: f.q };
+      if (f.board) params["board"] = f.board;
+      if (f.author) params["author"] = f.author;
+      if (f.solved) params["solved"] = "true";
+      return { url: `/api/search`, params };
+    });
+  }
+
+  config() {
+    return httpResource<ClientConfig>(() => `/api/config`);
+  }
+
+  stats() {
+    return httpResource<Stats>(() => `/api/admin/stats`);
+  }
+
+  updateBoard(slug: string, input: { name?: string; description?: string }) {
+    return firstValueFrom(this.#http.patch<Board>(`/api/boards/${slug}`, input));
+  }
+
+  deleteBoard(slug: string) {
+    return firstValueFrom(this.#http.delete<void>(`/api/boards/${slug}`));
+  }
+
+  reorderBoards(slugs: string[]) {
+    return firstValueFrom(this.#http.put<Board[]>(`/api/boards`, { slugs }));
+  }
+
+  setSubscription(threadId: string, subscribed: boolean) {
+    return firstValueFrom(
+      this.#http.put<Thread>(`/api/threads/${threadId}/subscription`, { subscribed }),
     );
+  }
+
+  ban(userId: string, input: { reason: string; days: number | null }) {
+    return firstValueFrom(this.#http.put<Ban>(`/api/users/${userId}/ban`, input));
+  }
+
+  unban(userId: string) {
+    return firstValueFrom(this.#http.delete<void>(`/api/users/${userId}/ban`));
+  }
+
+  updateSettings(input: { emailDigest?: boolean }) {
+    return firstValueFrom(this.#http.patch<Me>(`/api/me/settings`, input));
+  }
+
+  exportAccount() {
+    return firstValueFrom(this.#http.get<unknown>(`/api/me/export`));
+  }
+
+  deleteAccount(deleteContent: boolean) {
+    return firstValueFrom(
+      this.#http.post<void>(`/api/me/delete`, { deleteContent, confirm: "DELETE" }),
+    );
+  }
+
+  savePushSubscription(sub: { endpoint: string; p256dh: string; auth: string }) {
+    return firstValueFrom(this.#http.post<void>(`/api/push/subscriptions`, sub));
+  }
+
+  removePushSubscription(endpoint: string) {
+    return firstValueFrom(this.#http.post<void>(`/api/push/subscriptions/remove`, { endpoint }));
   }
 
   notifications() {
@@ -64,7 +131,7 @@ export class Api {
     return firstValueFrom(this.#http.post<Board>(`/api/boards`, input));
   }
 
-  createThread(slug: string, input: { title: string; body: string }) {
+  createThread(slug: string, input: { title: string; body: string; turnstileToken?: string }) {
     return firstValueFrom(this.#http.post<Thread>(`/api/boards/${slug}/threads`, input));
   }
 
@@ -84,7 +151,7 @@ export class Api {
     return firstValueFrom(this.#http.put<Thread>(`/api/threads/${id}/solution`, { postId }));
   }
 
-  createPost(threadId: string, input: { body: string }) {
+  createPost(threadId: string, input: { body: string; turnstileToken?: string }) {
     return firstValueFrom(this.#http.post<Post>(`/api/threads/${threadId}/posts`, input));
   }
 
@@ -130,12 +197,21 @@ export class Api {
 export function errorMessage(err: unknown): string {
   if (err instanceof HttpErrorResponse) {
     const body = err.error as { message?: string } | null;
-    if (body?.message) return body.message;
-    if (err.status === 400) return "Please check your input.";
-    if (err.status === 401) return "Please sign in to post.";
-    if (err.status === 403) return "You're not allowed to do that.";
-    if (err.status === 429) return "Slow down — try again in a minute.";
-    return err.message;
+    const byStatus: Record<number, Parameters<typeof t>[0]> = {
+      400: "error.400",
+      401: "error.401",
+      403: "error.403",
+      404: "error.404",
+      429: "error.429",
+    };
+    // Server messages are English; elsewhere prefer the translated generic message,
+    // except for 400s and 403s whose detail (validation, bans) matters.
+    const key = byStatus[err.status];
+    if (body?.message && (document.documentElement.lang === "en" || !key || err.status === 403)) {
+      return body.message;
+    }
+    if (key) return t(key as "error.400");
+    return body?.message ?? t("common.error");
   }
-  return String(err);
+  return err instanceof Error ? err.message : String(err);
 }

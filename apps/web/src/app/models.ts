@@ -24,6 +24,8 @@ export interface Thread {
   solvedPostId: string | null;
   /** When the signed-in viewer last read the thread; `null` if never (or signed out). */
   lastReadAt: string | null;
+  /** Whether the signed-in viewer gets notified about new posts. */
+  subscribed: boolean;
 }
 
 export interface Reaction {
@@ -72,6 +74,28 @@ export interface PostRef {
   createdAt: string;
 }
 
+export interface Ban {
+  reason: string;
+  /** `null` means permanent. */
+  until: string | null;
+}
+
+export interface ClientConfig {
+  turnstileSiteKey: string | null;
+  vapidPublicKey: string | null;
+  emailEnabled: boolean;
+}
+
+export interface Stats {
+  users: number;
+  threads: number;
+  posts: number;
+  activeUsers7d: number;
+  newUsers7d: number;
+  openReports: number;
+  postsPerDay: { day: string; posts: number }[];
+}
+
 export interface Me {
   id: string;
   name: string;
@@ -79,6 +103,9 @@ export interface Me {
   image: string | null;
   role: Role;
   unreadNotifications: number;
+  postCount: number;
+  ban: Ban | null;
+  emailDigest: boolean;
 }
 
 export interface PublicUser {
@@ -92,6 +119,8 @@ export interface PublicUser {
 
 export interface UserProfile {
   user: PublicUser;
+  /** Only shown to moderators. */
+  ban: Ban | null;
   threadCount: number;
   postCount: number;
   threads: Thread[];

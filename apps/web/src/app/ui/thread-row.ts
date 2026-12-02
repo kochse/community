@@ -1,5 +1,6 @@
-import { Component, computed, input } from "@angular/core";
+import { Component, computed, inject, input } from "@angular/core";
 import { RouterLink } from "@angular/router";
+import { I18n } from "../i18n";
 import type { Thread } from "../models";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "./avatar";
@@ -9,33 +10,41 @@ import { Avatar } from "./avatar";
   selector: "app-thread-row",
   imports: [RouterLink, TimeAgoPipe, Avatar],
   template: `
-    @let t = thread();
-    <a [routerLink]="['/t', t.id]" class="row" [class.unread]="unread()">
-      <app-avatar [name]="t.author" [image]="t.authorImage" />
+    @let th = thread();
+    <a [routerLink]="['/t', th.id]" class="row" [class.unread]="unread()">
+      <app-avatar [name]="th.author" [image]="th.authorImage" />
       <div class="row-main">
         <div class="thread-title">
           @if (unread()) {
-            <span class="dot" title="New posts" aria-label="New posts"></span>
+            <span
+              class="dot"
+              [title]="t('row.newPosts')"
+              [attr.aria-label]="t('row.newPosts')"
+            ></span>
           }
-          @if (t.pinned) {
-            <span class="badge-inline" title="Pinned">📌</span>
+          @if (th.pinned) {
+            <span class="badge-inline" [title]="t('row.pinned')">📌</span>
           }
-          @if (t.locked) {
-            <span class="badge-inline" title="Locked">🔒</span>
+          @if (th.locked) {
+            <span class="badge-inline" [title]="t('row.locked')">🔒</span>
           }
-          <strong>{{ t.title }}</strong>
-          @if (t.solvedPostId) {
-            <span class="tag solved">✓ Solved</span>
+          <strong>{{ th.title }}</strong>
+          @if (th.solvedPostId) {
+            <span class="tag solved">{{ t("row.solved") }}</span>
           }
         </div>
-        <div class="muted">by {{ t.author }} · last post {{ t.lastPostAt | timeAgo }}</div>
+        <div class="muted">
+          {{ t("common.by", { name: th.author }) }} ·
+          {{ t("common.lastPost", { when: (th.lastPostAt | timeAgo) }) }}
+        </div>
       </div>
-      <span class="pill">{{ t.postCount }} {{ t.postCount === 1 ? "post" : "posts" }}</span>
+      <span class="pill">{{ t("common.posts", { n: th.postCount }) }}</span>
     </a>
   `,
   host: { style: "display: contents" },
 })
 export class ThreadRow {
+  protected readonly t = inject(I18n).t;
   readonly thread = input.required<Thread>();
   /** Read state only means something for signed-in viewers. */
   readonly signedIn = input(false);

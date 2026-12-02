@@ -1,7 +1,7 @@
 import { HttpClient, httpResource } from "@angular/common/http";
 import { DestroyRef, Injectable, computed, inject } from "@angular/core";
 import { firstValueFrom } from "rxjs";
-import type { Me } from "./models";
+import type { ClientConfig, Me } from "./models";
 
 export interface User {
   id: string;
@@ -30,6 +30,16 @@ export class Auth {
   readonly role = computed(() => (this.#me.hasValue() ? (this.#me.value()?.role ?? null) : null));
   readonly isModerator = computed(() => this.role() === "moderator" || this.role() === "admin");
   readonly isAdmin = computed(() => this.role() === "admin");
+  readonly me = computed(() => (this.#me.hasValue() ? this.#me.value() : null));
+  readonly ban = computed(() => this.me()?.ban ?? null);
+  /** New members must pass Turnstile (when configured) before their first post. */
+  readonly needsVerification = computed(
+    () => !!this.config()?.turnstileSiteKey && this.me()?.postCount === 0,
+  );
+
+  readonly #config = httpResource<ClientConfig>(() => "/api/config");
+  readonly config = computed(() => (this.#config.hasValue() ? this.#config.value() : null));
+
   readonly unreadNotifications = computed(() =>
     this.#me.hasValue() ? (this.#me.value()?.unreadNotifications ?? 0) : 0,
   );
@@ -54,6 +64,11 @@ export class Auth {
       }),
     );
     if (res.url) location.href = res.url;
+  }
+
+  /** After the account was deleted server-side: forget the session. */
+  forgetSession() {
+    this.#session.reload();
   }
 
   async signOut() {

@@ -1,6 +1,17 @@
-import { Component, ElementRef, inject, input, model, signal, viewChild } from "@angular/core";
+import {
+  Component,
+  ElementRef,
+  effect,
+  inject,
+  input,
+  model,
+  signal,
+  untracked,
+  viewChild,
+} from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Api, errorMessage } from "../api.service";
+import { I18n } from "../i18n";
 import type { PublicUser } from "../models";
 import { Markdown } from "./markdown";
 
@@ -46,7 +57,7 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
           [attr.aria-selected]="!preview()"
           (click)="preview.set(false)"
         >
-          Write
+          {{ t("composer.write") }}
         </button>
         <button
           type="button"
@@ -56,7 +67,7 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
           [attr.aria-selected]="preview()"
           (click)="preview.set(true)"
         >
-          Preview
+          {{ t("composer.preview") }}
         </button>
         <span class="spacer"></span>
         <label class="tool" [class.disabled]="uploading()">
@@ -66,7 +77,7 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
             (change)="pickImage($event)"
             [disabled]="uploading()"
           />
-          <span>{{ uploading() ? "Uploading…" : "🖼 Image" }}</span>
+          <span>{{ uploading() ? t("composer.uploading") : t("composer.image") }}</span>
         </label>
       </div>
 
@@ -75,7 +86,7 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
           @if (value().trim()) {
             <app-markdown [text]="value()" />
           } @else {
-            <p class="muted">Nothing to preview.</p>
+            <p class="muted">{{ t("composer.nothing") }}</p>
           }
         </div>
       } @else {
@@ -113,7 +124,10 @@ const MENTION_AT_CARET = /(?:^|[^\p{L}\p{N}_@])@([\p{L}\p{N}_.-]{0,40})$/u;
         </div>
       }
       <p class="muted hint">
-        Markdown supported: **bold**, _italic_, \`code\`, lists, links. Mention people with &#64;.
+        @if (restored()) {
+          <span class="tag">{{ t("composer.draft") }}</span>
+        }
+        {{ t("composer.hint") }}
       </p>
       @if (uploadError()) {
         <p class="error">{{ uploadError() }}</p>
@@ -126,10 +140,14 @@ export class Composer {
   readonly value = model.required<string>();
   readonly name = input("body");
   readonly rows = input(5);
-  readonly label = input("Message");
+  readonly label = input(inject(I18n).t("composer.message"));
+  /** When set, unsent text is kept in localStorage under this key. */
+  readonly draftKey = input<string>();
   readonly placeholder = input("");
 
+  protected readonly t = inject(I18n).t;
   protected readonly preview = signal(false);
+  protected readonly restored = signal(false);
   protected readonly uploading = signal(false);
   protected readonly uploadError = signal("");
   protected readonly suggestions = signal<PublicUser[]>([]);
@@ -137,6 +155,46 @@ export class Composer {
   private readonly area = viewChild<ElementRef<HTMLTextAreaElement>>("area");
   #mentionQuery = "";
   #debounce: ReturnType<typeof setTimeout> | undefined;
+  #saveTimer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor() {
+    // Restore a draft once, then keep it in sync (an empty value — e.g. after sending — clears it).
+    let restoredFor: string | undefined;
+    effect(() => {
+      const key = this.draftKey();
+      const value = this.value();
+      if (!key) return;
+      const storageKey = `draft:${key}`;
+      if (restoredFor !== key) {
+        restoredFor = key;
+        const draft = localStorage.getItem(storageKey);
+        if (draft && !value.trim()) {
+          untracked(() => {
+            this.value.set(draft);
+            this.restored.set(true);
+          });
+          return;
+        }
+      }
+      clearTimeout(this.#saveTimer);
+      if (!value.trim()) {
+        localStorage.removeItem(storageKey);
+        untracked(() => this.restored.set(false));
+        return;
+      }
+      this.#saveTimer = setTimeout(() => localStorage.setItem(storageKey, value), 400);
+    });
+  }
+
+  /** Focuses the text area and puts the caret at the end. */
+  focus() {
+    this.preview.set(false);
+    setTimeout(() => {
+      const area = this.area()?.nativeElement;
+      area?.focus();
+      area?.setSelectionRange(area.value.length, area.value.length);
+    });
+  }
 
   /** Replaces the current selection with `text` and moves the caret after it. */
   #insert(text: string, replaceBefore = 0) {

@@ -10,7 +10,8 @@
     "destroy": "alchemy destroy",
     "build": "pnpm --filter @community/web build",
     "typecheck": "tsc -p . && pnpm --filter @community/web exec tsc -p tsconfig.app.json --noEmit",
-    "test": "node --test --no-warnings apps/api/test/*.test.ts",
+    "test": "node --test --no-warnings apps/api/test/*.test.ts apps/web/og.test.ts",
+    "e2e": "pnpm --filter @community/web e2e",
     "lint": "oxlint",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check"

@@ -1,8 +1,11 @@
 import { Component, effect, inject, signal } from "@angular/core";
 import { FormsModule } from "@angular/forms";
-import { RouterLink } from "@angular/router";
-import { errorMessage } from "../api.service";
+import { Router, RouterLink } from "@angular/router";
+import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
+import { I18n } from "../i18n";
+import { Avatar } from "../ui/avatar";
+import { pageTitle } from "../ui/title";
 
 const AVATAR_SIZE = 256;
 
@@ -35,28 +38,32 @@ async function toSquareWebp(file: File): Promise<Blob> {
   );
 }
 
+type PushState = "unsupported" | "denied" | "off" | "on";
+
+const base64UrlToBytes = (text: string) => {
+  const b64 = text.replaceAll("-", "+").replaceAll("_", "/");
+  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+};
+
 @Component({
   selector: "app-profile-page",
-  imports: [RouterLink, FormsModule],
+  imports: [RouterLink, FormsModule, Avatar],
   template: `
-    <nav class="crumbs"><a routerLink="/">Boards</a></nav>
+    <nav class="crumbs">
+      <a routerLink="/">{{ t("common.boards") }}</a>
+    </nav>
 
-    @if (auth.loading() && !auth.user()) {
-      <h1>Profile</h1>
-      <p class="muted">Loading…</p>
+    @if (deleted()) {
+      <h1>{{ t("profile.title") }}</h1>
+      <p>{{ t("settings.deleted") }}</p>
+    } @else if (auth.loading() && !auth.user()) {
+      <h1>{{ t("profile.title") }}</h1>
+      <p class="muted">{{ t("common.loading") }}</p>
     } @else if (auth.user(); as user) {
       <header class="profile-header">
         <div class="profile-picture">
-          @if (user.image) {
-            <img
-              class="avatar-lg"
-              [src]="user.image"
-              alt="Profile picture"
-              referrerpolicy="no-referrer"
-            />
-          } @else {
-            <div class="avatar-lg placeholder">{{ initial(user.name) }}</div>
-          }
+          <app-avatar [name]="user.name" [image]="user.image" size="lg" />
           <label class="upload">
             <input
               type="file"
@@ -64,13 +71,15 @@ async function toSquareWebp(file: File): Promise<Blob> {
               (change)="upload($event)"
               [disabled]="uploading()"
             />
-            <span>{{ uploading() ? "Uploading…" : "Change picture" }}</span>
+            <span>{{ uploading() ? t("composer.uploading") : t("profile.changePicture") }}</span>
           </label>
         </div>
         <div class="profile-title">
           <h1>{{ user.name }}</h1>
           <p class="muted">{{ user.email }}</p>
-          <p><a [routerLink]="['/u', user.id]">View public profile</a></p>
+          <p>
+            <a [routerLink]="['/u', user.id]">{{ t("profile.viewPublic") }}</a>
+          </p>
         </div>
       </header>
       @if (uploadError()) {
@@ -78,28 +87,105 @@ async function toSquareWebp(file: File): Promise<Blob> {
       }
 
       <section class="card">
-        <h2>Edit profile</h2>
+        <h2>{{ t("profile.edit") }}</h2>
         <form (ngSubmit)="save()" class="form">
-          <label>Name <input name="name" [(ngModel)]="name" required maxlength="80" /></label>
+          <label
+            >{{ t("profile.name") }}
+            <input name="name" [(ngModel)]="name" required maxlength="80" />
+          </label>
           @if (saveError()) {
             <p class="error">{{ saveError() }}</p>
           }
           <button type="submit" [disabled]="saving() || !name.trim() || name.trim() === user.name">
-            {{ saved() ? "Saved" : "Save" }}
+            {{ saved() ? t("common.saved") : t("common.save") }}
           </button>
         </form>
       </section>
+
+      @if (auth.config()?.emailEnabled || auth.config()?.vapidPublicKey) {
+        <section class="card">
+          <h2>{{ t("settings.notifications") }}</h2>
+          @if (auth.config()?.emailEnabled) {
+            <label class="check">
+              <input
+                type="checkbox"
+                [checked]="auth.me()?.emailDigest"
+                (change)="setDigest($any($event.target).checked)"
+              />
+              {{ t("settings.emailDigest") }}
+            </label>
+          }
+          @if (auth.config()?.vapidPublicKey) {
+            <div class="setting">
+              <span>{{ t("settings.push") }}</span>
+              @switch (push()) {
+                @case ("unsupported") {
+                  <span class="muted">{{ t("settings.pushUnsupported") }}</span>
+                }
+                @case ("denied") {
+                  <span class="muted">{{ t("settings.pushDenied") }}</span>
+                }
+                @case ("on") {
+                  <span class="muted">{{ t("settings.pushOn") }}</span>
+                  <button type="button" class="secondary" (click)="disablePush()">
+                    {{ t("settings.pushDisable") }}
+                  </button>
+                }
+                @default {
+                  <button type="button" (click)="enablePush()">
+                    {{ t("settings.pushEnable") }}
+                  </button>
+                }
+              }
+            </div>
+          }
+          @if (settingsError()) {
+            <p class="error">{{ settingsError() }}</p>
+          }
+        </section>
+      }
+
+      <section class="card">
+        <h2>{{ t("settings.data") }}</h2>
+        <button type="button" class="secondary" (click)="exportData()">
+          {{ t("settings.export") }}
+        </button>
+
+        <details class="danger-zone">
+          <summary>{{ t("settings.deleteTitle") }}</summary>
+          <p class="muted">{{ t("settings.deleteHint") }}</p>
+          <form class="form" (ngSubmit)="deleteAccount()">
+            <label class="check">
+              <input type="checkbox" name="deleteContent" [(ngModel)]="deleteContent" />
+              {{ t("settings.deleteContent") }}
+            </label>
+            <label
+              >{{ t("settings.deleteConfirm") }}
+              <input name="confirm" [(ngModel)]="confirmText" autocomplete="off" />
+            </label>
+            @if (deleteError()) {
+              <p class="error">{{ deleteError() }}</p>
+            }
+            <button type="submit" class="danger" [disabled]="confirmText !== 'DELETE' || saving()">
+              {{ t("settings.deleteButton") }}
+            </button>
+          </form>
+        </details>
+      </section>
     } @else {
-      <h1>Profile</h1>
+      <h1>{{ t("profile.title") }}</h1>
       <p class="muted">
-        <button type="button" (click)="auth.signInWithGoogle()">Sign in with Google</button>
-        to see your profile.
+        <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+        {{ t("profile.signInToSee") }}
       </p>
     }
   `,
 })
 export class ProfilePage {
   protected readonly auth = inject(Auth);
+  readonly #api = inject(Api);
+  readonly #router = inject(Router);
+  protected readonly t = inject(I18n).t;
 
   protected name = "";
   protected readonly saving = signal(false);
@@ -107,16 +193,30 @@ export class ProfilePage {
   protected readonly saveError = signal("");
   protected readonly uploading = signal(false);
   protected readonly uploadError = signal("");
+  protected readonly settingsError = signal("");
+  protected readonly push = signal<PushState>("off");
+  protected deleteContent = false;
+  protected confirmText = "";
+  protected readonly deleteError = signal("");
+  protected readonly deleted = signal(false);
 
   constructor() {
+    pageTitle(() => this.t("profile.title"));
     effect(() => {
       const user = this.auth.user();
       if (user) this.name = user.name;
     });
+    void this.#checkPush();
   }
 
-  protected initial(name: string) {
-    return name.trim().charAt(0).toUpperCase() || "?";
+  async #checkPush() {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+      return this.push.set("unsupported");
+    }
+    if (Notification.permission === "denied") return this.push.set("denied");
+    const registration = await navigator.serviceWorker.getRegistration();
+    const sub = await registration?.pushManager.getSubscription();
+    this.push.set(sub ? "on" : "off");
   }
 
   protected async save() {
@@ -134,9 +234,9 @@ export class ProfilePage {
   }
 
   protected async upload(event: Event) {
-    const input = event.target as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = "";
+    const picker = event.target as HTMLInputElement;
+    const file = picker.files?.[0];
+    picker.value = "";
     if (!file) return;
     this.uploading.set(true);
     this.uploadError.set("");
@@ -146,6 +246,87 @@ export class ProfilePage {
       this.uploadError.set(errorMessage(err));
     } finally {
       this.uploading.set(false);
+    }
+  }
+
+  protected async setDigest(on: boolean) {
+    this.settingsError.set("");
+    try {
+      await this.#api.updateSettings({ emailDigest: on });
+      this.auth.refreshMe();
+    } catch (err) {
+      this.settingsError.set(errorMessage(err));
+    }
+  }
+
+  protected async enablePush() {
+    this.settingsError.set("");
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted")
+        return this.push.set(permission === "denied" ? "denied" : "off");
+      const registration = await navigator.serviceWorker.register("/sw.js");
+      await navigator.serviceWorker.ready;
+      const sub = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: base64UrlToBytes(this.auth.config()!.vapidPublicKey!),
+      });
+      const json = sub.toJSON();
+      await this.#api.savePushSubscription({
+        endpoint: sub.endpoint,
+        p256dh: json.keys?.["p256dh"] ?? "",
+        auth: json.keys?.["auth"] ?? "",
+      });
+      this.push.set("on");
+    } catch (err) {
+      this.settingsError.set(errorMessage(err));
+    }
+  }
+
+  protected async disablePush() {
+    this.settingsError.set("");
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      const sub = await registration?.pushManager.getSubscription();
+      if (sub) {
+        await this.#api.removePushSubscription(sub.endpoint);
+        await sub.unsubscribe();
+      }
+      this.push.set("off");
+    } catch (err) {
+      this.settingsError.set(errorMessage(err));
+    }
+  }
+
+  protected async exportData() {
+    try {
+      const data = await this.#api.exportAccount();
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+      );
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `community-export-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      this.settingsError.set(errorMessage(err));
+    }
+  }
+
+  protected async deleteAccount() {
+    this.saving.set(true);
+    this.deleteError.set("");
+    try {
+      await this.disablePush();
+      await this.#api.deleteAccount(this.deleteContent);
+      this.deleted.set(true);
+      this.auth.forgetSession();
+      setTimeout(() => void this.#router.navigate(["/"]), 2500);
+    } catch (err) {
+      this.deleteError.set(errorMessage(err));
+    } finally {
+      this.saving.set(false);
     }
   }
 }

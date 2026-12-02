@@ -1,34 +1,45 @@
+import { HttpErrorResponse } from "@angular/common/http";
 import { Component, inject, signal } from "@angular/core";
 import { RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
+import { I18n } from "../i18n";
 import type { Report } from "../models";
 import { TimeAgoPipe } from "../time-ago.pipe";
+import { pageTitle } from "../ui/title";
 
 @Component({
   selector: "app-mod-page",
   imports: [RouterLink, TimeAgoPipe],
   template: `
-    <nav class="crumbs"><a routerLink="/">Boards</a></nav>
-    <h1>Moderation</h1>
+    <nav class="crumbs">
+      <a routerLink="/">{{ t("common.boards") }}</a>
+    </nav>
+    <div class="page-head">
+      <h1>{{ t("mod.title") }}</h1>
+      @if (auth.isModerator()) {
+        <a routerLink="/admin">{{ t("mod.dashboard") }} →</a>
+      }
+    </div>
 
     @if (!auth.isModerator()) {
-      <p class="muted">Only moderators can see this page.</p>
+      <p class="muted">{{ t("mod.onlyMods") }}</p>
     } @else if (reports.isLoading() && !reports.hasValue()) {
-      <p class="muted">Loading…</p>
+      <p class="muted">{{ t("common.loading") }}</p>
     } @else if (reports.error()) {
-      <p class="error">Could not load reports.</p>
+      <p class="error">{{ t("mod.loadError") }}</p>
     } @else {
       @if (error()) {
         <p class="error">{{ error() }}</p>
       }
-      <h2>Open reports</h2>
+      <h2>{{ t("mod.open") }}</h2>
       <ul class="list">
         @for (r of reports.value() ?? []; track r.id) {
           <li class="report">
             <div class="muted">
               <a [routerLink]="['/u', r.reporterId]">{{ r.reporterName }}</a>
-              reported {{ r.createdAt | timeAgo }}: <strong>{{ r.reason }}</strong>
+              {{ t("mod.reported", { when: (r.createdAt | timeAgo) }) }}
+              <strong>{{ r.reason }}</strong>
             </div>
             <blockquote>
               <a [routerLink]="['/t', r.post.threadId]" [fragment]="'p-' + r.post.postId">
@@ -38,12 +49,16 @@ import { TimeAgoPipe } from "../time-ago.pipe";
               <div class="excerpt">{{ r.post.excerpt }}</div>
             </blockquote>
             <div class="actions">
-              <button type="button" class="secondary" (click)="resolve(r)">Dismiss</button>
-              <button type="button" class="danger" (click)="removePost(r)">Delete post</button>
+              <button type="button" class="secondary" (click)="resolve(r)">
+                {{ t("mod.dismiss") }}
+              </button>
+              <button type="button" class="danger" (click)="removePost(r)">
+                {{ t("mod.deletePost") }}
+              </button>
             </div>
           </li>
         } @empty {
-          <li class="muted">No open reports. 🎉</li>
+          <li class="muted">{{ t("mod.empty") }}</li>
         }
       </ul>
     }
@@ -52,8 +67,13 @@ import { TimeAgoPipe } from "../time-ago.pipe";
 export class ModPage {
   readonly #api = inject(Api);
   protected readonly auth = inject(Auth);
+  protected readonly t = inject(I18n).t;
   protected readonly reports = this.#api.reports();
   protected readonly error = signal("");
+
+  constructor() {
+    pageTitle(() => this.t("mod.title"));
+  }
 
   async #act(action: () => Promise<unknown>) {
     this.error.set("");
@@ -71,13 +91,13 @@ export class ModPage {
 
   /** Deletes the post (or its whole thread, if it's the opening post) and closes the report. */
   protected removePost(report: Report) {
-    if (!confirm("Delete this post?")) return;
+    if (!confirm(this.t("thread.confirmDeletePost"))) return;
     return this.#act(async () => {
       try {
         await this.#api.deletePost(report.post.postId);
       } catch (err) {
-        if (!errorMessage(err).includes("opening post")) throw err;
-        if (!confirm("That's the thread's opening post. Delete the whole thread?")) return;
+        if (!(err instanceof HttpErrorResponse && err.status === 400)) throw err;
+        if (!confirm(this.t("mod.confirmOpening"))) return;
         await this.#api.deleteThread(report.post.threadId);
         return; // deleting the thread removes its reports too
       }

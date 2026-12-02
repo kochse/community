@@ -17,6 +17,7 @@ export const routes: Routes = [
     path: "search",
     loadComponent: () => import("./pages/search.page").then((m) => m.SearchPage),
   },
+  { path: "admin", loadComponent: () => import("./pages/admin.page").then((m) => m.AdminPage) },
   { path: "mod", loadComponent: () => import("./pages/mod.page").then((m) => m.ModPage) },
   { path: "**", redirectTo: "" },
 ];

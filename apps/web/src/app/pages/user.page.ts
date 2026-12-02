@@ -1,21 +1,28 @@
 import { Component, inject, input, signal } from "@angular/core";
+import { FormsModule } from "@angular/forms";
 import { RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
+import { I18n } from "../i18n";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "../ui/avatar";
 import { ThreadRow } from "../ui/thread-row";
+import { pageTitle } from "../ui/title";
+
+const BAN_LENGTHS = [1, 7, 30];
 
 @Component({
   selector: "app-user-page",
-  imports: [RouterLink, TimeAgoPipe, Avatar, ThreadRow],
+  imports: [RouterLink, FormsModule, TimeAgoPipe, Avatar, ThreadRow],
   template: `
-    <nav class="crumbs"><a routerLink="/">Boards</a></nav>
+    <nav class="crumbs">
+      <a routerLink="/">{{ t("common.boards") }}</a>
+    </nav>
 
     @if (profile.isLoading() && !profile.hasValue()) {
-      <p class="muted">Loading…</p>
+      <p class="muted">{{ t("common.loading") }}</p>
     } @else if (profile.error()) {
-      <p class="error">User not found.</p>
+      <p class="error">{{ t("user.notFound") }}</p>
     } @else if (profile.value(); as p) {
       <header class="profile-header">
         <app-avatar [name]="p.user.name" [image]="p.user.image" size="lg" />
@@ -23,48 +30,92 @@ import { ThreadRow } from "../ui/thread-row";
           <h1>
             {{ p.user.name }}
             @if (p.user.role !== "member") {
-              <span class="tag role">{{ p.user.role }}</span>
+              <span class="tag role">{{ t(roleKey(p.user.role)) }}</span>
             }
           </h1>
           <p class="muted">
-            &#64;{{ p.user.handle }} · joined {{ p.user.createdAt | timeAgo }} ·
-            {{ p.threadCount }} threads · {{ p.postCount }} posts
+            &#64;{{ p.user.handle }} ·
+            {{ t("user.joined", { when: (p.user.createdAt | timeAgo) }) }} ·
+            {{ t("common.threads", { n: p.threadCount }) }} ·
+            {{ t("common.posts", { n: p.postCount }) }}
           </p>
-          @if (auth.user()?.id === p.user.id) {
-            <p><a routerLink="/profile">Edit your profile</a></p>
-          }
+          <p class="actions">
+            @if (auth.user()?.id === p.user.id) {
+              <a routerLink="/profile">{{ t("user.editYours") }}</a>
+            }
+            <a routerLink="/search" [queryParams]="{ author: p.user.id, authorName: p.user.name }">
+              {{ t("user.searchPosts") }}
+            </a>
+          </p>
         </div>
       </header>
 
+      @if (error()) {
+        <p class="error">{{ error() }}</p>
+      }
+
       @if (auth.isAdmin() && p.user.role !== "admin") {
         <section class="card">
-          <h2>Role</h2>
-          <p class="muted">
-            Moderators can pin, lock, edit and delete any post, and handle reports.
-          </p>
+          <h2>{{ t("user.role") }}</h2>
+          <p class="muted">{{ t("user.roleHint") }}</p>
           <button
             type="button"
             [disabled]="busy()"
             (click)="setRole(p.user.id, p.user.role === 'moderator' ? 'member' : 'moderator')"
           >
-            {{ p.user.role === "moderator" ? "Remove moderator" : "Make moderator" }}
+            {{ p.user.role === "moderator" ? t("user.removeMod") : t("user.makeMod") }}
           </button>
-          @if (error()) {
-            <p class="error">{{ error() }}</p>
+        </section>
+      }
+
+      @if (auth.isModerator() && p.user.role === "member" && auth.user()?.id !== p.user.id) {
+        <section class="card">
+          <h2>{{ t("user.banTitle") }}</h2>
+          @if (p.ban; as ban) {
+            <p class="error">
+              {{
+                t("user.bannedUntil", {
+                  until: ban.until ? i18n.date(ban.until) : "",
+                  reason: ban.reason,
+                })
+              }}
+            </p>
+            <button type="button" class="secondary" [disabled]="busy()" (click)="unban(p.user.id)">
+              {{ t("user.unban") }}
+            </button>
+          } @else {
+            <form class="form" (ngSubmit)="ban(p.user.id)">
+              <label
+                >{{ t("user.banReason") }}
+                <input name="reason" [(ngModel)]="banReason" required maxlength="500" />
+              </label>
+              <label
+                >{{ t("user.banLength") }}
+                <select name="days" [(ngModel)]="banDays">
+                  @for (d of banLengths; track d) {
+                    <option [ngValue]="d">{{ t("user.banDays", { n: d }) }}</option>
+                  }
+                  <option [ngValue]="null">{{ t("user.banForever") }}</option>
+                </select>
+              </label>
+              <button type="submit" class="danger" [disabled]="busy() || !banReason.trim()">
+                {{ t("user.ban") }}
+              </button>
+            </form>
           }
         </section>
       }
 
-      <h2>Recent threads</h2>
+      <h2>{{ t("user.recentThreads") }}</h2>
       <ul class="list">
-        @for (t of p.threads; track t.id) {
-          <li><app-thread-row [thread]="t" [signedIn]="!!auth.user()" /></li>
+        @for (th of p.threads; track th.id) {
+          <li><app-thread-row [thread]="th" [signedIn]="!!auth.user()" /></li>
         } @empty {
-          <li class="muted">No threads yet.</li>
+          <li class="muted">{{ t("user.noThreads") }}</li>
         }
       </ul>
 
-      <h2>Recent posts</h2>
+      <h2>{{ t("user.recentPosts") }}</h2>
       <ul class="list">
         @for (post of p.posts; track post.postId) {
           <li>
@@ -72,12 +123,14 @@ import { ThreadRow } from "../ui/thread-row";
               <div class="row-main">
                 <strong>{{ post.threadTitle }}</strong>
                 <div class="excerpt">{{ post.excerpt }}</div>
-                <div class="muted">in {{ post.boardName }} · {{ post.createdAt | timeAgo }}</div>
+                <div class="muted">
+                  {{ t("common.in", { board: post.boardName }) }} · {{ post.createdAt | timeAgo }}
+                </div>
               </div>
             </a>
           </li>
         } @empty {
-          <li class="muted">No posts yet.</li>
+          <li class="muted">{{ t("user.noPosts") }}</li>
         }
       </ul>
     }
@@ -86,21 +139,50 @@ import { ThreadRow } from "../ui/thread-row";
 export class UserPage {
   readonly #api = inject(Api);
   protected readonly auth = inject(Auth);
+  protected readonly i18n = inject(I18n);
+  protected readonly t = this.i18n.t;
+  /** A user id, or `@handle` (from mention links). */
   readonly id = input.required<string>();
   protected readonly profile = this.#api.user(this.id);
   protected readonly busy = signal(false);
   protected readonly error = signal("");
+  protected readonly banLengths = BAN_LENGTHS;
+  protected banReason = "";
+  protected banDays: number | null = 7;
 
-  protected async setRole(userId: string, role: "member" | "moderator") {
+  constructor() {
+    pageTitle(() => (this.profile.hasValue() ? this.profile.value().user.name : null));
+  }
+
+  protected roleKey(role: "member" | "moderator" | "admin") {
+    return `role.${role}` as const;
+  }
+
+  async #act(action: () => Promise<unknown>) {
     this.busy.set(true);
     this.error.set("");
     try {
-      await this.#api.setRole(userId, role);
+      await action();
       this.profile.reload();
     } catch (err) {
       this.error.set(errorMessage(err));
     } finally {
       this.busy.set(false);
     }
+  }
+
+  protected setRole(userId: string, role: "member" | "moderator") {
+    return this.#act(() => this.#api.setRole(userId, role));
+  }
+
+  protected ban(userId: string) {
+    return this.#act(async () => {
+      await this.#api.ban(userId, { reason: this.banReason.trim(), days: this.banDays });
+      this.banReason = "";
+    });
+  }
+
+  protected unban(userId: string) {
+    return this.#act(() => this.#api.unban(userId));
   }
 }
