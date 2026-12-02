@@ -2,6 +2,7 @@
 // Only the Cloudflare glue is replaced: sign-in is `GET /api/test/login?as=<user>` (a cookie
 // instead of Better Auth), uploads live in memory, and live updates and push are off.
 // Run `ng build` first; Playwright starts this via playwright.config.ts.
+import { createHmac } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import { existsSync, readFileSync } from "node:fs";
 import { extname } from "node:path";
@@ -10,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
 import { apiDocsHtml, apiPlatform, makeApiLayer, openApiSpec } from "../../api/src/api.ts";
+import { type Auth, makeAuth } from "../../api/src/auth.ts";
 import { ClientConfig } from "../../api/src/domain.ts";
 import { renderRss } from "../../api/src/feed.ts";
 import { type Actor, makeRepo } from "../../api/src/repo.ts";
@@ -20,6 +22,7 @@ const PORT = Number(process.env["PORT"] ?? 4321);
 const dist = new URL("../dist/web/browser/", import.meta.url);
 
 let db: ReturnType<typeof makeTestDb>;
+let auth: Auth;
 let users: Record<string, Actor>;
 const uploads = new Map<string, { type: string; body: Buffer }>();
 const repo = (lang: "en" | "de" = "en") =>
@@ -30,6 +33,14 @@ const run = <A, E>(e: Effect.Effect<A, E>) => Effect.runPromise(e as Effect.Effe
 
 const seed = async () => {
   db = makeTestDb();
+  auth = makeAuth({
+    db: db.sqlite,
+    secret: "e2e-test-secret-that-is-at-least-32-chars",
+    googleClientId: "test",
+    googleClientSecret: "test",
+    rpID: "localhost",
+    origin: `http://localhost:${PORT}`,
+  });
   users = {
     admin: db.addUser("admin", "Ada Admin", "admin@example.com"),
     alice: db.addUser("alice", "Alice Smith"),
@@ -83,13 +94,29 @@ const seed = async () => {
   await run(r.startConversation(bob!, "alice", "Hi Alice, thanks for the help!"));
 };
 
-const viewerFrom = (cookie: string | null | undefined) => {
+const sessionCookieFor = async (userId: string) => {
+  const ctx = await auth.$context;
+  const session = await ctx.internalAdapter.createSession(userId);
+  const sig = createHmac("sha256", ctx.secret).update(session.token).digest("base64");
+  const value = encodeURIComponent(`${session.token}.${sig}`);
+  return `${ctx.authCookies.sessionToken.name}=${value}; Path=/; HttpOnly`;
+};
+
+const viewerFrom = async (cookie: string | null | undefined): Promise<Actor | null> => {
   const as = /(?:^|; )as=(\w+)/.exec(cookie ?? "")?.[1];
   const user = as ? users[as] : undefined;
-  if (!user) return null;
-  // Deleted accounts no longer exist.
-  const row = db.sqlite.prepare(`SELECT 1 FROM "user" WHERE id = ?`).get(user.id);
-  return row ? user : null;
+  if (user) {
+    // Deleted accounts no longer exist.
+    const row = db.sqlite.prepare(`SELECT 1 FROM "user" WHERE id = ?`).get(user.id);
+    return row ? user : null;
+  }
+  if (cookie?.includes("better-auth.session_token=")) {
+    const session = await auth.api.getSession({
+      headers: new Headers({ cookie, host: `localhost:${PORT}` }),
+    });
+    if (session?.user) return session.user satisfies Actor as Actor;
+  }
+  return null;
 };
 
 const { handler } = HttpRouter.toWebHandler(
@@ -98,7 +125,7 @@ const { handler } = HttpRouter.toWebHandler(
       Effect.sync(() =>
         makeRepo(db.d1, { adminEmails: new Set(["admin@example.com"]), lang, ...hooks }),
       ),
-    viewer: (headers) => Effect.sync(() => viewerFrom(headers.get("cookie"))),
+    viewer: (headers) => Effect.promise(() => viewerFrom(headers.get("cookie"))),
     allowWrite: () => Effect.succeed(true),
     verifyHuman: null,
     broadcast: () => Effect.void,
@@ -138,7 +165,7 @@ createServer(async (req, res) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(value));
   };
-  const viewer = viewerFrom(req.headers.cookie);
+  const viewer = await viewerFrom(req.headers.cookie);
 
   if (url.pathname === "/api/openapi.json") return json(200, openApiSpec());
   if (url.pathname === "/api/docs") {
@@ -151,8 +178,13 @@ createServer(async (req, res) => {
     return json(200, {});
   }
   if (url.pathname === "/api/test/login") {
+    const as = url.searchParams.get("as") ?? "";
+    const cookies = [`as=${as}; Path=/`];
+    const target = as ? users[as] : undefined;
+    if (target) cookies.push(await sessionCookieFor(target.id));
+    else cookies.push("better-auth.session_token=; Path=/; Max-Age=0");
     res.writeHead(302, {
-      "set-cookie": `as=${url.searchParams.get("as") ?? ""}; Path=/`,
+      "set-cookie": cookies,
       location: url.searchParams.get("to") ?? "/",
     });
     return res.end();
@@ -164,8 +196,26 @@ createServer(async (req, res) => {
     );
   }
   if (url.pathname === "/api/auth/sign-out") {
-    res.writeHead(200, { "set-cookie": "as=; Path=/; Max-Age=0" });
+    res.writeHead(200, {
+      "set-cookie": ["as=; Path=/; Max-Age=0", "better-auth.session_token=; Path=/; Max-Age=0"],
+    });
     return res.end("{}");
+  }
+  if (url.pathname.startsWith("/api/auth/passkey/")) {
+    const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req);
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v) headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+    }
+    const response = await auth.handler(new Request(url, { method: req.method, headers, body }));
+    const outHeaders: Record<string, string | string[]> = {};
+    response.headers.forEach((v, k) => {
+      if (k.toLowerCase() !== "set-cookie") outHeaders[k] = v;
+    });
+    const setCookies = response.headers.getSetCookie();
+    if (setCookies.length > 0) outHeaders["set-cookie"] = setCookies;
+    res.writeHead(response.status, outHeaders);
+    return res.end(Buffer.from(await response.arrayBuffer()));
   }
   if (url.pathname === "/api/uploads" && req.method === "POST") {
     if (!viewer) return json(401, { message: "Please sign in first." });

@@ -1,3 +1,4 @@
+import { passkey } from "@better-auth/passkey";
 import { betterAuth } from "better-auth";
 import type { BetterAuthOptions } from "better-auth";
 import { magicLink } from "better-auth/plugins";
@@ -9,6 +10,12 @@ export interface AuthConfig {
   googleClientSecret: string;
   githubClientId?: string;
   githubClientSecret?: string;
+  /** Relying party ID for WebAuthn passkeys (e.g. "community.cagx.de" or "localhost"). */
+  rpID?: string;
+  /** Relying party display name shown in browser passkey prompts. */
+  rpName?: string;
+  /** Explicit WebAuthn origin(s); defaults to the request's resolved base URL. */
+  origin?: string | string[];
   /** When set, members can also sign in with a link sent by email. */
   sendMagicLink?: (email: string, url: string) => Promise<void>;
 }
@@ -31,14 +38,21 @@ export const makeAuth = (config: AuthConfig) =>
     // The resolved base URL's origin is always trusted; these cover local dev.
     trustedOrigins: ["http://localhost:*", "http://127.0.0.1:*"],
     advanced: { trustedProxyHeaders: true },
-    plugins: config.sendMagicLink
-      ? [
-          magicLink({
-            expiresIn: 15 * 60,
-            sendMagicLink: ({ email, url }) => config.sendMagicLink!(email, url),
-          }),
-        ]
-      : [],
+    plugins: [
+      passkey({
+        rpID: config.rpID,
+        rpName: config.rpName ?? "Community",
+        ...(config.origin ? { origin: config.origin } : {}),
+      }),
+      ...(config.sendMagicLink
+        ? [
+            magicLink({
+              expiresIn: 15 * 60,
+              sendMagicLink: ({ email, url }) => config.sendMagicLink!(email, url),
+            }),
+          ]
+        : []),
+    ],
     socialProviders: {
       google: {
         clientId: config.googleClientId,

@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@better-auth/passkey": "1.7.29",
     "better-auth": "1.7.29",
     "effect": "4.1.7"
   }
