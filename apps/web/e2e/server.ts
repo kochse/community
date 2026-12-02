@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as HttpRouter from "effect/http/HttpRouter";
-import { apiPlatform, makeApiLayer } from "../../api/src/api.ts";
+import { apiDocsHtml, apiPlatform, makeApiLayer, openApiSpec } from "../../api/src/api.ts";
 import { ClientConfig } from "../../api/src/domain.ts";
 import { renderRss } from "../../api/src/feed.ts";
 import { type Actor, makeRepo } from "../../api/src/repo.ts";
@@ -34,6 +34,8 @@ const seed = async () => {
     admin: db.addUser("admin", "Ada Admin", "admin@example.com"),
     alice: db.addUser("alice", "Alice Smith"),
     bob: db.addUser("bob", "Bob Builder"),
+    // Signed up but hasn't confirmed the house rules yet.
+    newbie: db.addUser("newbie", "", "newbie@example.com", { onboarded: false }),
   };
   const r = repo();
   const { admin, alice, bob } = users as Record<string, Actor>;
@@ -138,6 +140,11 @@ createServer(async (req, res) => {
   };
   const viewer = viewerFrom(req.headers.cookie);
 
+  if (url.pathname === "/api/openapi.json") return json(200, openApiSpec());
+  if (url.pathname === "/api/docs") {
+    res.writeHead(200, { "content-type": "text/html" });
+    return res.end(apiDocsHtml);
+  }
   if (url.pathname === "/api/test/reset") {
     await seed();
     uploads.clear();

@@ -41,20 +41,40 @@ import { pageTitle } from "../ui/title";
               {{ t("mod.reported", { when: (r.createdAt | timeAgo) }) }}
               <strong>{{ r.reason }}</strong>
             </div>
-            <blockquote>
-              <a [routerLink]="['/t', r.post.threadId]" [fragment]="'p-' + r.post.postId">
-                {{ r.post.threadTitle }}
-              </a>
-              — {{ r.post.author }}
-              <div class="excerpt">{{ r.post.excerpt }}</div>
-            </blockquote>
+            @if (r.post; as post) {
+              <blockquote>
+                <a [routerLink]="['/t', post.threadId]" [fragment]="'p-' + post.postId">
+                  {{ post.threadTitle }}
+                </a>
+                — {{ post.author }}
+                <div class="excerpt">{{ post.excerpt }}</div>
+              </blockquote>
+            }
+            @if (r.message; as message) {
+              <blockquote>
+                <span class="tag">{{ t("mod.privateMessage") }}</span>
+                @if (message.authorId) {
+                  <a [routerLink]="['/u', message.authorId]">{{ message.author }}</a>
+                } @else {
+                  {{ message.author }}
+                }
+                · {{ message.createdAt | timeAgo }}
+                <div class="excerpt">{{ message.body }}</div>
+              </blockquote>
+            }
             <div class="actions">
               <button type="button" class="secondary" (click)="resolve(r)">
                 {{ t("mod.dismiss") }}
               </button>
-              <button type="button" class="danger" (click)="removePost(r)">
-                {{ t("mod.deletePost") }}
-              </button>
+              @if (r.post) {
+                <button type="button" class="danger" (click)="removePost(r)">
+                  {{ t("mod.deletePost") }}
+                </button>
+              } @else {
+                <button type="button" class="danger" (click)="removeMessage(r)">
+                  {{ t("mod.deleteMessage") }}
+                </button>
+              }
             </div>
           </li>
         } @empty {
@@ -141,16 +161,22 @@ export class ModPage {
     return this.#act(() => this.#api.resolveReport(report.id));
   }
 
+  /** Deletes a reported private message (which closes its report). */
+  protected removeMessage(report: Report) {
+    if (!confirm(this.t("messages.confirmDelete"))) return;
+    return this.#act(() => this.#api.deleteMessage(report.message!.messageId));
+  }
+
   /** Deletes the post (or its whole thread, if it's the opening post) and closes the report. */
   protected removePost(report: Report) {
     if (!confirm(this.t("thread.confirmDeletePost"))) return;
     return this.#act(async () => {
       try {
-        await this.#api.deletePost(report.post.postId);
+        await this.#api.deletePost(report.post!.postId);
       } catch (err) {
         if (!(err instanceof HttpErrorResponse && err.status === 400)) throw err;
         if (!confirm(this.t("mod.confirmOpening"))) return;
-        await this.#api.deleteThread(report.post.threadId);
+        await this.#api.deleteThread(report.post!.threadId);
         return; // deleting the thread removes its reports too
       }
       await this.#api.resolveReport(report.id);

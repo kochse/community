@@ -1657,3 +1657,45 @@ li.post.focused {
 .footer-link:hover {
   color: var(--accent-fg);
 }
+
+/* Reputation, badges, rules, messages, sign-in */
+.rep {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+}
+.rep-chip {
+  color: var(--accent-soft-fg);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.badge-chip {
+  color: var(--text-2);
+}
+.rules {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 8px;
+}
+.message-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  font-size: 12px;
+}
+.message-actions button.link {
+  color: inherit;
+  opacity: 0.75;
+}
+.signin {
+  display: grid;
+  gap: 16px;
+  max-width: 480px;
+}
+.signin-providers button {
+  min-width: 220px;
+}

@@ -58,24 +58,33 @@ export class Auth {
     this.#me.reload();
   }
 
-  async signInWithGoogle() {
+  /** Signs in with Google or GitHub, coming back to `returnTo` (default: this page). */
+  async signInWith(provider: "google" | "github", returnTo = location.href) {
     const res = await firstValueFrom(
       this.#http.post<{ url?: string }>("/api/auth/sign-in/social", {
-        provider: "google",
-        callbackURL: location.href,
+        provider,
+        callbackURL: new URL(returnTo, location.origin).href,
       }),
     );
     if (res.url) location.href = res.url;
   }
 
-  async signInWithGithub() {
-    const res = await firstValueFrom(
-      this.#http.post<{ url?: string }>("/api/auth/sign-in/social", {
-        provider: "github",
-        callbackURL: location.href,
+  signInWithGoogle() {
+    return this.signInWith("google");
+  }
+
+  signInWithGithub() {
+    return this.signInWith("github");
+  }
+
+  /** Emails a one-time sign-in link (when the server can send email). */
+  async sendSignInLink(email: string, returnTo = "/") {
+    await firstValueFrom(
+      this.#http.post("/api/auth/sign-in/magic-link", {
+        email,
+        callbackURL: new URL(returnTo, location.origin).href,
       }),
     );
-    if (res.url) location.href = res.url;
   }
 
   /** After the account was deleted server-side: forget the session. */

@@ -173,6 +173,32 @@ export class Api {
     );
   }
 
+  bookmark(threadId: string, bookmarked: boolean) {
+    return firstValueFrom(
+      this.#http.put<Thread>(`/api/threads/${threadId}/bookmark`, { bookmarked }),
+    );
+  }
+
+  bookmarks() {
+    return httpResource<Thread[]>(() => `/api/bookmarks`);
+  }
+
+  markBoardRead(slug: string) {
+    return firstValueFrom(this.#http.post<void>(`/api/boards/${slug}/read`, {}));
+  }
+
+  onboard(input: { acceptRules: true; name?: string; handle?: string; emailDigest?: boolean }) {
+    return firstValueFrom(this.#http.post<Me>(`/api/me/onboarding`, input));
+  }
+
+  reportMessage(messageId: string, reason: string) {
+    return firstValueFrom(this.#http.post<void>(`/api/messages/${messageId}/report`, { reason }));
+  }
+
+  deleteMessage(messageId: string) {
+    return firstValueFrom(this.#http.delete<void>(`/api/messages/${messageId}`));
+  }
+
   modLog() {
     return httpResource<ModLogEntry[]>(() => `/api/admin/log`);
   }

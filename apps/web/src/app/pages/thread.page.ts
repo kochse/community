@@ -91,6 +91,14 @@ const isEditable = (el: EventTarget | null) =>
               >
                 {{ th.subscribed ? t("thread.unfollow") : t("thread.follow") }}
               </button>
+              <button
+                type="button"
+                class="secondary"
+                [attr.aria-pressed]="th.bookmarked"
+                (click)="toggleBookmark()"
+              >
+                {{ th.bookmarked ? t("bookmarks.remove") : t("bookmarks.add") }}
+              </button>
             }
           </div>
         </div>
@@ -229,6 +237,12 @@ const isEditable = (el: EventTarget | null) =>
                 <span class="post-meta">
                   @if (p.authorId) {
                     <a class="author" [routerLink]="['/u', p.authorId]">{{ p.author }}</a>
+                    @if (p.authorReputation !== null) {
+                      <span class="rep" [title]="t('rep.title')"
+                        >{{ p.authorReputation
+                        }}<span class="sr-only"> {{ t("rep.points") }}</span></span
+                      >
+                    }
                   } @else {
                     <span class="author">{{ p.author }}</span>
                   }
@@ -403,7 +417,7 @@ const isEditable = (el: EventTarget | null) =>
           </form>
         } @else {
           <p class="muted card">
-            <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+            <a class="button" routerLink="/signin">{{ t("app.signIn") }}</a>
             @if (auth.config()?.githubAuth) {
               <button type="button" class="secondary" (click)="auth.signInWithGithub()">
                 {{ t("app.signInGithub") }}
@@ -666,6 +680,11 @@ export class ThreadPage {
   protected canReply() {
     const th = this.thread();
     return !!this.auth.user() && !!th && (!th.locked || this.auth.isModerator());
+  }
+
+  protected toggleBookmark() {
+    const th = this.thread()!;
+    return this.#act(async () => this.thread.set(await this.#api.bookmark(th.id, !th.bookmarked)));
   }
 
   protected toggleFollow() {

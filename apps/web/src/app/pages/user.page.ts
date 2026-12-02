@@ -3,7 +3,7 @@ import { FormsModule } from "@angular/forms";
 import { Router, RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
-import { I18n } from "../i18n";
+import { hasKey, I18n } from "../i18n";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "../ui/avatar";
 import { Composer } from "../ui/composer";
@@ -50,6 +50,15 @@ const BAN_LENGTHS = [1, 7, 30];
           </p>
         </div>
       </header>
+
+      <div class="chips" [attr.aria-label]="t('rep.title')">
+        <span class="chip rep-chip">{{ t("rep.total", { n: p.reputation }) }}</span>
+        <span class="chip">{{ t("rep.accepted", { n: p.acceptedAnswers }) }}</span>
+        <span class="chip">{{ t("rep.reactions", { n: p.reactionsReceived }) }}</span>
+        @for (b of p.badges; track b) {
+          <span class="tag badge-chip" [title]="badgeHint(b)">{{ badgeName(b) }}</span>
+        }
+      </div>
 
       @if (error()) {
         <p class="error" role="alert">{{ error() }}</p>
@@ -179,6 +188,16 @@ export class UserPage {
 
   constructor() {
     pageTitle(() => (this.profile.hasValue() ? this.profile.value().user.name : null));
+  }
+
+  protected badgeName(id: string) {
+    const key = `badge.${id}`;
+    return hasKey(key) ? this.t(key as "badge.helper") : id;
+  }
+
+  protected badgeHint(id: string) {
+    const key = `badge.${id}.hint`;
+    return hasKey(key) ? this.t(key as "badge.helper.hint") : "";
   }
 
   protected roleKey(role: "member" | "moderator" | "admin") {

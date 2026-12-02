@@ -29,6 +29,7 @@ export interface Thread {
   subscribed: boolean;
   tags: string[];
   hasPoll: boolean;
+  bookmarked: boolean;
 }
 
 export type FeedFilter = "active" | "unsolved" | "following";
@@ -134,6 +135,7 @@ export interface Post {
   createdAt: string;
   editedAt: string | null;
   reactions: Reaction[];
+  authorReputation: number | null;
 }
 
 export interface BoardWithThreads {
@@ -177,6 +179,7 @@ export interface ClientConfig {
   vapidPublicKey: string | null;
   emailEnabled: boolean;
   githubAuth: boolean;
+  magicLinkAuth: boolean;
 }
 
 export interface Stats {
@@ -201,6 +204,7 @@ export interface Me {
   emailDigest: boolean;
   handle: string;
   unreadMessages: number;
+  onboarded: boolean;
 }
 
 export interface PublicUser {
@@ -220,6 +224,10 @@ export interface UserProfile {
   blocked: boolean;
   threadCount: number;
   postCount: number;
+  acceptedAnswers: number;
+  reactionsReceived: number;
+  reputation: number;
+  badges: string[];
   threads: Thread[];
   posts: PostRef[];
 }
@@ -237,13 +245,23 @@ export interface Notification {
   readAt: string | null;
 }
 
+export interface ReportedMessage {
+  messageId: string;
+  authorId: string | null;
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
 export interface Report {
   id: string;
+  kind: "post" | "message";
   reason: string;
   createdAt: string;
   reporterId: string;
   reporterName: string;
-  post: PostRef;
+  post: PostRef | null;
+  message: ReportedMessage | null;
 }
 
 /** Live events for a thread, sent over its WebSocket. */

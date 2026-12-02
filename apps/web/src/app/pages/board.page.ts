@@ -36,6 +36,9 @@ import { parseTags } from "../ui/tags";
             {{ t("board.rss") }}
           </a>
           @if (auth.user()) {
+            <button type="button" class="secondary" (click)="markRead()">
+              {{ t("board.markRead") }}
+            </button>
             <a class="button" href="#new-thread">{{ t("board.newThread") }}</a>
           }
         </div>
@@ -160,7 +163,7 @@ import { parseTags } from "../ui/tags";
           </form>
         } @else {
           <p class="muted">
-            <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+            <a class="button" routerLink="/signin">{{ t("app.signIn") }}</a>
             @if (auth.config()?.githubAuth) {
               <button type="button" class="secondary" (click)="auth.signInWithGithub()">
                 {{ t("app.signInGithub") }}
@@ -234,6 +237,12 @@ export class BoardPage {
     } catch (err) {
       this.loadError.set(errorMessage(err));
     }
+  }
+
+  protected async markRead() {
+    await this.#api.markBoardRead(this.slug());
+    this.auth.refreshMe();
+    await this.#load(this.slug(), this.tag());
   }
 
   protected async loadMore() {

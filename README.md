@@ -12,6 +12,8 @@ apps/api/
   src/repo.ts               # all queries + permission rules (runtime-independent, tested)
   src/messages.ts           # error messages in English and German (from Accept-Language)
   src/backups.ts            # weekly gzipped NDJSON backups to R2
+  src/restore.ts            # backup -> SQL for `wrangler d1 execute` (scripts/restore.ts)
+  src/webhooks.ts           # Discord/Slack webhooks: new-thread announcements, error alerts
   src/live.ts               # ThreadRoom Durable Object: live updates over WebSockets
   src/webpush.ts            # Web Push (RFC 8291 encryption + VAPID) with WebCrypto
   src/mail.ts               # weekly digest emails (Resend)
@@ -61,6 +63,18 @@ apps/web/                 # Angular 22 (zoneless, signals, httpResource), Englis
 - Syntax-highlighted code blocks with copy button, GitHub repo/issue/PR preview cards, post
   permalinks, jump-to-first-unread, `Ctrl/Cmd+K` command palette, `j`/`k`/`r` thread shortcuts
 - Optional GitHub sign-in alongside Google
+
+### Community care
+
+- Private messages can be reported; moderators see only the reported message and may delete it
+- Bookmarks (`/bookmarks`) and "Mark all read" per board
+- Reputation (15 per accepted answer, 2 per reaction from someone else, 1 per post) and badges
+  (First post, Helper, Expert, Popular, Regular, Veteran) on profiles; reputation next to authors
+- New members confirm the house rules on `/welcome` (and pick a name and handle) before writing;
+  everyone who joined earlier counts as onboarded
+- Sign-in page (`/signin`) with Google, optional GitHub, and an optional email link (when Resend
+  is configured)
+- API reference: OpenAPI 3.1 at `/api/openapi.json`, rendered at `/api/docs`
 
 ## API
 
@@ -142,12 +156,16 @@ session cookies are first-party.
 
    Optional integrations — each stays off until its settings are present:
 
-   | Feature              | Settings                                                                                                       |
-   | -------------------- | -------------------------------------------------------------------------------------------------------------- |
-   | GitHub sign-in       | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` (callback `/api/auth/callback/github`)                              |
-   | Push notifications   | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (generate with `node apps/api/scripts/vapid-keys.ts`) |
-   | Weekly email digests | `RESEND_API_KEY`, `MAIL_FROM` (a sender on a domain verified in Resend)                                        |
-   | Turnstile            | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` (widget must allow the site's host)                               |
+   | Feature               | Settings                                                                                                       |
+   | --------------------- | -------------------------------------------------------------------------------------------------------------- |
+   | GitHub sign-in        | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` (callback `/api/auth/callback/github`)                              |
+   | Push notifications    | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (generate with `node apps/api/scripts/vapid-keys.ts`) |
+   | Weekly email digests  | `RESEND_API_KEY`, `MAIL_FROM` (a sender on a domain verified in Resend)                                        |
+   | Turnstile             | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` (widget must allow the site's host)                               |
+   | Sign-in by email link | `RESEND_API_KEY`, `MAIL_FROM` (same as digests; turns on automatically)                                        |
+   | Error alerts          | `ALERT_WEBHOOK_URL` (Discord or Slack incoming webhook)                                                        |
+   | New-thread posts      | `ANNOUNCE_WEBHOOK_URL` (Discord or Slack incoming webhook)                                                     |
+   | Rate-limit namespace  | `RATE_LIMIT_NAMESPACE` (default `1001`; previews use `9<PR number>`)                                           |
 
    Alchemy reads these at deploy/dev time and binds them to the Api worker as secrets.
 
@@ -160,14 +178,30 @@ backed up (it is rebuilt from posts, as in migration `0005`).
 
 For recent mistakes, D1's own point-in-time restore is quicker:
 `pnpm exec wrangler d1 time-travel restore <database> --timestamp <ISO time>` (last 30 days).
-To restore from an R2 backup, download the day's files, gunzip them, and insert the rows table by
-table into a fresh database with the migrations applied (parents first: `user`, `boards`,
-`threads`, `posts`, then the rest). Signed-in sessions are not restored, so everyone signs in
-again.
+To restore from an R2 backup into a database with all migrations applied:
+
+1. Download one day's files (`<date>/*.ndjson.gz`) from the `Backups` bucket into a folder, e.g.
+   with `pnpm exec wrangler r2 object get <bucket>/<date>/<table>.ndjson.gz --file <folder>/<table>.ndjson.gz --remote`.
+2. `node apps/api/scripts/restore.ts <folder> > restore.sql`
+3. `pnpm exec wrangler d1 execute <database> --remote --file restore.sql`
+
+Rows are upserted (parents first) and the search index is rebuilt. Sessions are not restored, so
+everyone signs in again. The round trip is covered by `apps/api/test/ops.test.ts`.
+
+## Monitoring
+
+Workers Logs and Workers Issues are on (see `observability` in `apps/api/src/worker.ts`): errors
+are grouped in the Cloudflare dashboard, which can notify you. With `ALERT_WEBHOOK_URL` (a Discord
+or Slack incoming webhook) the Api worker also posts server errors (5xx), crashes and failed cron
+jobs to that channel, at most once per kind of error every 5 minutes.
+
+`ANNOUNCE_WEBHOOK_URL` (also Discord or Slack) gets a message for every new thread.
 
 ## Rate limiting
 
-Writes are limited to 20 per minute per user. If the rate limiter itself is unavailable, writes are
+Writes are limited to 20 per minute per user. Each deploy stage should count separately:
+production uses rate-limit namespace `1001`, and the preview workflow sets
+`RATE_LIMIT_NAMESPACE` to `9<PR number>`. If the rate limiter itself is unavailable, writes are
 allowed and a warning is logged: an outage of the limiter shouldn't take the forum down.
 
 ## Commands

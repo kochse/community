@@ -25,7 +25,7 @@ import { pageTitle } from "../ui/title";
 
     @if (!auth.user() && !auth.loading()) {
       <p class="muted">
-        <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+        <a class="button" routerLink="/signin">{{ t("app.signIn") }}</a>
         {{ t("notifications.signIn") }}
       </p>
     } @else if (list.isLoading() && !list.hasValue()) {

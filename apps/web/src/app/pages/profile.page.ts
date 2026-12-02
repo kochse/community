@@ -199,7 +199,7 @@ const base64UrlToBytes = (text: string) => {
     } @else {
       <h1>{{ t("profile.title") }}</h1>
       <p class="muted">
-        <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
+        <a class="button" routerLink="/signin">{{ t("app.signIn") }}</a>
         {{ t("profile.signInToSee") }}
       </p>
     }

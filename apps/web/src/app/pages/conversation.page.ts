@@ -50,6 +50,17 @@ import { pageTitle } from "../ui/title";
           <li class="message" [class.mine]="m.authorId === auth.user()?.id">
             <div class="message-meta">{{ m.author }} · {{ m.createdAt | timeAgo }}</div>
             <app-markdown [text]="m.body" />
+            <div class="message-actions">
+              @if (m.authorId === auth.user()?.id) {
+                <button type="button" class="link" (click)="remove(m)">
+                  {{ t("common.delete") }}
+                </button>
+              } @else if (m.authorId) {
+                <button type="button" class="link" (click)="report(m)">
+                  {{ t("thread.report") }}
+                </button>
+              }
+            </div>
           </li>
         }
       </ol>
@@ -135,6 +146,27 @@ export class ConversationPage {
 
   #scrollToEnd() {
     setTimeout(() => window.scrollTo({ top: document.body.scrollHeight }));
+  }
+
+  protected async remove(message: Message) {
+    if (!confirm(this.t("messages.confirmDelete"))) return;
+    try {
+      await this.#api.deleteMessage(message.id);
+      this.messages.update((list) => list.filter((m) => m.id !== message.id));
+    } catch (err) {
+      this.error.set(errorMessage(err));
+    }
+  }
+
+  protected async report(message: Message) {
+    const reason = prompt(this.t("messages.reportPrompt"))?.trim();
+    if (!reason) return;
+    try {
+      await this.#api.reportMessage(message.id, reason.slice(0, 500));
+      alert(this.t("thread.reported"));
+    } catch (err) {
+      this.error.set(errorMessage(err));
+    }
   }
 
   protected async send() {

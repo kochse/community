@@ -25,6 +25,15 @@ export const routes: Routes = [
     path: "messages/:id",
     loadComponent: () => import("./pages/conversation.page").then((m) => m.ConversationPage),
   },
+  { path: "signin", loadComponent: () => import("./pages/signin.page").then((m) => m.SigninPage) },
+  {
+    path: "welcome",
+    loadComponent: () => import("./pages/welcome.page").then((m) => m.WelcomePage),
+  },
+  {
+    path: "bookmarks",
+    loadComponent: () => import("./pages/bookmarks.page").then((m) => m.BookmarksPage),
+  },
   { path: "admin", loadComponent: () => import("./pages/admin.page").then((m) => m.AdminPage) },
   { path: "mod", loadComponent: () => import("./pages/mod.page").then((m) => m.ModPage) },
   { path: "**", redirectTo: "" },

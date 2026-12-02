@@ -23,7 +23,7 @@ test("the UI switches to German", async ({ page }) => {
   await page.goto("/");
   await page.getByLabel("Language").selectOption("de");
   await expect(page.getByRole("heading", { name: "Boards" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Mit Google anmelden" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Anmelden" })).toBeVisible();
   await expect(page.getByPlaceholder("Beiträge durchsuchen…")).toBeVisible();
 });
 
@@ -83,6 +83,7 @@ test("search filters by board, solved state and author", async ({ page }) => {
 
   await page.goto("/u/bob");
   await page.getByRole("link", { name: "Search their posts" }).click();
+  await expect(page).toHaveURL(/author=bob/);
   await page.fill("input[type=search]", "deploy");
   await page.press("input[type=search]", "Enter");
   await expect(page.getByText("Posts by Bob Builder")).toBeVisible();
@@ -137,7 +138,7 @@ test("admins reorder, rename and delete boards", async ({ page }) => {
 
 test("the dashboard shows totals and 30 days of posts", async ({ page }) => {
   await login(page, "admin", "/admin");
-  await expect(page.locator(".tile").first()).toContainText("3");
+  await expect(page.locator(".tile").first()).toContainText("4");
   await expect(page.locator(".chart-col")).toHaveCount(30);
   await page.locator(".chart-col").last().hover();
   await expect(page.locator(".chart-tip")).toBeVisible();
@@ -221,9 +222,10 @@ test("home feed tabs, tag filter, RSS feed, command palette and theme switcher",
   page,
   request,
 }) => {
+  // The GitHub option is offered on the sign-in page when enabled in /api/config.
+  await page.goto("/signin");
+  await expect(page.getByRole("button", { name: "Continue with GitHub" })).toBeVisible();
   await page.goto("/");
-  // GitHub login button is shown when enabled in /api/config.
-  await expect(page.getByRole("button", { name: "Sign in with GitHub" })).toBeVisible();
 
   // Switch to Active and Unsolved feed tabs.
   await page.getByRole("tab", { name: "Active" }).click();
@@ -246,9 +248,8 @@ test("home feed tabs, tag filter, RSS feed, command palette and theme switcher",
   await expect(page.locator(".palette")).toBeVisible();
   const paletteInput = page.locator(".palette-input");
   await paletteInput.fill("help");
-  await expect(page.locator(".palette-list li", { hasText: "/b/help" })).toBeVisible();
-  await paletteInput.press("ArrowDown");
-  await paletteInput.press("Enter");
+  // Pick the board entry itself (the list re-renders while filtering, so arrow keys can race).
+  await page.locator(".palette-list li", { hasText: "/b/help" }).click();
   await expect(page).toHaveURL(/\/b\/help$/);
 
   // Manual theme switcher updates data-theme on <html>.

@@ -19,6 +19,9 @@ const pages: [string, string | null, string, string][] = [
   ["messages", "alice", "/messages", ".list"],
   ["notifications", "alice", "/notifications", "h1"],
   ["moderation", "admin", "/mod", ".log-table"],
+  ["sign-in", null, "/signin", "h1"],
+  ["welcome", "newbie", "/welcome", ".rules"],
+  ["bookmarks", "alice", "/bookmarks", "h1"],
   ["dashboard", "admin", "/admin", ".chart"],
 ];
 

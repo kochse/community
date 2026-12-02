@@ -1,4 +1,4 @@
-import { Component, ElementRef, inject, signal, viewChild } from "@angular/core";
+import { Component, ElementRef, effect, inject, signal, viewChild } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { Router, RouterLink, RouterOutlet } from "@angular/router";
 import { Api } from "./api.service";
@@ -85,12 +85,7 @@ import { Icon } from "./ui/icon";
               <span class="account-name">{{ user.name }}</span>
             </a>
           } @else if (!auth.loading()) {
-            <button type="button" (click)="auth.signInWithGoogle()">{{ t("app.signIn") }}</button>
-            @if (auth.config()?.githubAuth) {
-              <button type="button" class="secondary" (click)="auth.signInWithGithub()">
-                {{ t("app.signInGithub") }}
-              </button>
-            }
+            <a class="button" routerLink="/signin">{{ t("app.signIn") }}</a>
           }
         </div>
       </div>
@@ -126,6 +121,9 @@ import { Icon } from "./ui/icon";
               ><span>{{ t("messages.title") }}</span
               ><span class="count">{{ auth.unreadMessages() || "" }}</span></a
             >
+            <a routerLink="/bookmarks"
+              ><span>{{ t("bookmarks.title") }}</span></a
+            >
             <a routerLink="/profile"
               ><span>{{ t("profile.title") }}</span></a
             >
@@ -154,6 +152,9 @@ import { Icon } from "./ui/icon";
         </select>
       </label>
       <a href="/feed.xml" class="footer-link" target="_blank" rel="noopener">{{ t("app.rss") }}</a>
+      <a href="/api/docs" class="footer-link" target="_blank" rel="noopener">{{
+        t("app.apiDocs")
+      }}</a>
     </footer>
     <app-command-palette [(open)]="paletteOpen" [boards]="boards.value() ?? []" />
   `,
@@ -170,6 +171,20 @@ export class App {
   private readonly searchBox = viewChild.required<ElementRef<HTMLInputElement>>("searchBox");
   protected query = "";
   protected readonly paletteOpen = signal(false);
+
+  constructor() {
+    // New members confirm the house rules first.
+    effect(() => {
+      const me = this.auth.me();
+      if (me && !me.onboarded && !location.pathname.startsWith("/welcome")) {
+        // The first navigation may not have finished yet: remember the address bar's page.
+        if (!location.pathname.startsWith("/signin")) {
+          this.nav.returnTo.set(location.pathname + location.search);
+        }
+        void this.#router.navigate(["/welcome"]);
+      }
+    });
+  }
 
   protected search() {
     const q = this.query.trim();
