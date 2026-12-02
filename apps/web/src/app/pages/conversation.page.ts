@@ -1,14 +1,14 @@
-import { Component, effect, inject, input, signal, untracked } from "@angular/core";
+import { Component, computed, effect, inject, input, signal, untracked } from "@angular/core";
 import { FormsModule } from "@angular/forms";
 import { RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
 import { I18n } from "../i18n";
-import type { Conversation, Message } from "../models";
+import type { Conversation, LiveEvent, Message, PresenceEvent } from "../models";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "../ui/avatar";
 import { Composer } from "../ui/composer";
-import { connectLive } from "../ui/live";
+import { connectLive, formatTyping, type LiveConnection } from "../ui/live";
 import { Markdown } from "../ui/markdown";
 import { pageTitle } from "../ui/title";
 
@@ -33,6 +33,12 @@ import { pageTitle } from "../ui/title";
               <a [routerLink]="['/u', c.other.id]">{{ c.other.name }}</a>
             } @else {
               {{ t("messages.deletedUser") }}
+            }
+            @if (otherOnline()) {
+              <span class="chip live on">
+                <span class="live-dot" aria-hidden="true"></span>
+                {{ t("live.online") }}
+              </span>
             }
           </h1>
         </div>
@@ -65,10 +71,20 @@ import { pageTitle } from "../ui/title";
         }
       </ol>
 
+      @if (otherTyping(); as text) {
+        <p class="typing-indicator" role="status" aria-live="polite">
+          <span class="typing-dots" aria-hidden="true"
+            ><span></span><span></span><span></span
+          ></span>
+          {{ text }}
+        </p>
+      }
+
       @if (c.other) {
         <form class="form" (ngSubmit)="send()">
           <app-composer
-            [(value)]="body"
+            [value]="body()"
+            (valueChange)="onInput($event)"
             [rows]="3"
             [draftKey]="'dm:' + id()"
             [label]="t('messages.write')"
@@ -96,21 +112,64 @@ export class ConversationPage {
   protected readonly body = signal("");
   protected readonly busy = signal(false);
   protected readonly error = signal("");
+  protected readonly presence = signal<PresenceEvent | null>(null);
+
+  #liveConn: LiveConnection | null = null;
+  #typingExpiry: ReturnType<typeof setTimeout> | undefined;
+
+  protected readonly otherOnline = computed(() => {
+    const other = this.conversation()?.other;
+    return !!other && (this.presence()?.members ?? []).some((m) => m.id === other.id);
+  });
+
+  protected readonly otherTyping = computed(() => {
+    const other = this.conversation()?.other;
+    if (!other) return "";
+    return (this.presence()?.typing ?? []).some((u) => u.id === other.id)
+      ? formatTyping([other.name])
+      : "";
+  });
 
   constructor() {
     pageTitle(() => this.conversation()?.other?.name);
     effect((onCleanup) => {
       const id = this.id();
       untracked(() => void this.#load(id));
-      onCleanup(
-        connectLive(
-          `/api/conversations/${id}/live`,
-          () => void this.#refresh(),
-          () => void this.#refresh(),
-          () => undefined,
-        ),
+      const conn = connectLive(
+        `/api/conversations/${id}/live`,
+        (event) => this.#onLive(event),
+        () => void this.#refresh(),
+        (connected) => {
+          if (!connected) this.presence.set(null);
+        },
       );
+      this.#liveConn = conn;
+      onCleanup(() => {
+        clearTimeout(this.#typingExpiry);
+        conn.close();
+        if (this.#liveConn === conn) this.#liveConn = null;
+      });
     });
+  }
+
+  #onLive(event: LiveEvent) {
+    if (event.type === "presence") {
+      this.presence.set(event);
+      clearTimeout(this.#typingExpiry);
+      if (event.typing.length) {
+        this.#typingExpiry = setTimeout(() => {
+          this.presence.update((p) => (p ? { ...p, typing: [] } : p));
+        }, 5_500);
+      }
+      return;
+    }
+    void this.#refresh();
+  }
+
+  protected onInput(value: string) {
+    this.body.set(value);
+    if (value.trim()) this.#liveConn?.notifyTyping();
+    else this.#liveConn?.stopTyping();
   }
 
   async #load(id: string) {
@@ -174,6 +233,7 @@ export class ConversationPage {
     this.error.set("");
     try {
       const message = await this.#api.sendMessage(this.id(), this.body().trim());
+      this.#liveConn?.stopTyping();
       this.body.set("");
       if (!this.messages().some((m) => m.id === message.id)) {
         this.messages.update((list) => [...list, message]);

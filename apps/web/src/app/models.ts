@@ -264,12 +264,31 @@ export interface Report {
   message: ReportedMessage | null;
 }
 
-/** Live events for a thread, sent over its WebSocket. */
+export interface PresenceMember {
+  id: string;
+  name: string;
+  image: string | null;
+}
+
+export interface TypingMember {
+  id: string;
+  name: string;
+}
+
+export interface PresenceEvent {
+  type: "presence";
+  viewers: number;
+  members: PresenceMember[];
+  typing: TypingMember[];
+}
+
+/** Live events for a thread or conversation, sent over its WebSocket. */
 export type LiveEvent =
   | { type: "post"; postId: string }
   | { type: "post-deleted"; postId: string }
   | { type: "thread" }
   | { type: "thread-deleted" }
-  | { type: "message"; messageId: string };
+  | { type: "message"; messageId: string }
+  | PresenceEvent;
 
 export const REACTION_EMOJI = ["👍", "❤️", "🎉", "😄", "🤔", "👀"] as const;

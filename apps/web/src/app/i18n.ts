@@ -378,6 +378,14 @@ const en = {
   "mod.privateMessage": "private message",
   "mod.deleteMessage": "Delete message",
   "log.message.delete": "deleted a private message",
+
+  // Live presence & typing
+  "live.viewers": plural("1 reading", "{n} reading"),
+  "live.online": "Online",
+  "live.typingOne": (p: { name: string }) => `${p.name} is typing…`,
+  "live.typingTwo": (p: { a: string; b: string }) => `${p.a} and ${p.b} are typing…`,
+  "live.typingMany": (p: { a: string; b: string; n: number }) =>
+    `${p.a}, ${p.b} and ${p.n} ${p.n === 1 ? "other" : "others"} are typing…`,
 };
 
 export type Key = keyof typeof en;
@@ -741,6 +749,13 @@ const de: { [K in Key]: Entry<K> } = {
   "mod.privateMessage": "private Nachricht",
   "mod.deleteMessage": "Nachricht löschen",
   "log.message.delete": "hat eine private Nachricht gelöscht",
+
+  "live.viewers": plural("1 liest mit", "{n} lesen mit"),
+  "live.online": "Online",
+  "live.typingOne": (p) => `${p.name} tippt gerade…`,
+  "live.typingTwo": (p) => `${p.a} und ${p.b} tippen gerade…`,
+  "live.typingMany": (p) =>
+    `${p.a}, ${p.b} und ${p.n} ${p.n === 1 ? "weitere Person" : "weitere"} tippen gerade…`,
 };
 
 const dictionaries: Record<Lang, { [K in Key]: Entry<K> }> = { en, de };

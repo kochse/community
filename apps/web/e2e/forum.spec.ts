@@ -274,3 +274,57 @@ test("admins can set a board thread template that pre-fills new threads", async 
   await page.goto("/b/help");
   await expect(page.locator("app-composer textarea")).toHaveValue("## Problem\n\n## Steps");
 });
+
+test("live presence and typing indicators work in threads and direct messages", async ({
+  page,
+}) => {
+  const sentMessages: string[] = [];
+  await page.routeWebSocket(/\/api\/threads\/[^/]+\/live$/, (ws) => {
+    ws.onMessage((msg) => {
+      if (typeof msg === "string") sentMessages.push(msg);
+    });
+    // Send presence snapshot with 2 viewers and Alice typing.
+    ws.send(
+      JSON.stringify({
+        type: "presence",
+        viewers: 2,
+        members: [
+          { id: "alice", name: "Alice Smith", image: null },
+          { id: "bob", name: "Bob Builder", image: null },
+        ],
+        typing: [{ id: "alice", name: "Alice Smith" }],
+      }),
+    );
+  });
+
+  await login(page, "bob", "/b/help");
+  await page.getByText("How do I deploy to Cloudflare?").click();
+  await expect(page.locator(".chip.presence")).toHaveText("2 reading");
+  await expect(page.locator(".typing-indicator")).toContainText("Alice Smith is typing…");
+
+  // Typing in the reply composer sends a typing event over the WebSocket.
+  await page.locator("#reply textarea").fill("Working on a reply");
+  await expect
+    .poll(() => sentMessages.some((m) => m === JSON.stringify({ type: "typing", typing: true })))
+    .toBe(true);
+
+  // Direct messages show Online badge and typing indicator for the other member.
+  await page.routeWebSocket(/\/api\/conversations\/[^/]+\/live$/, (ws) => {
+    ws.send(
+      JSON.stringify({
+        type: "presence",
+        viewers: 2,
+        members: [
+          { id: "alice", name: "Alice Smith", image: null },
+          { id: "bob", name: "Bob Builder", image: null },
+        ],
+        typing: [{ id: "alice", name: "Alice Smith" }],
+      }),
+    );
+  });
+
+  await page.goto("/messages");
+  await page.locator(".list a").first().click();
+  await expect(page.locator(".profile-title .chip.live.on")).toContainText("Online");
+  await expect(page.locator(".typing-indicator")).toContainText("Alice Smith is typing…");
+});

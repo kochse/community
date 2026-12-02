@@ -438,19 +438,29 @@ export default class Api extends Cloudflare.Worker<Api>()(
           return json(426, { message: m("websocketExpected") });
         }
         const repo = yield* repoFor(lang);
+        const user = yield* viewerOf(new Headers(request.headers));
         if (kind === "thread") {
           const exists = yield* repo.findThread(id).pipe(
             Effect.as(true),
             Effect.catchTag("NotFound", () => Effect.succeed(false)),
           );
           if (!exists) return json(404, { message: m("threadNotFound") });
-          return yield* rooms.getByName(id).fetch(request);
-        }
-        const user = yield* viewerOf(new Headers(request.headers));
-        if (!user || !(yield* repo.isMember(user, id))) {
+        } else if (!user || !(yield* repo.isMember(user, id))) {
           return json(404, { message: m("conversationNotFound") });
         }
-        return yield* rooms.getByName(`dm:${id}`).fetch(request);
+        // Strip any client-supplied presence headers before attaching the verified viewer.
+        const headers = new Headers(request.headers);
+        headers.delete("x-live-user-id");
+        headers.delete("x-live-user-name");
+        headers.delete("x-live-user-image");
+        if (user) {
+          headers.set("x-live-user-id", user.id);
+          headers.set("x-live-user-name", encodeURIComponent(user.name));
+          if (user.image) headers.set("x-live-user-image", user.image);
+        }
+        const webReq = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+        const forwarded = HttpServerRequest.fromWeb(new Request(webReq, { headers }));
+        return yield* rooms.getByName(kind === "thread" ? id : `dm:${id}`).fetch(forwarded);
       });
 
     /** Serves an RSS 2.0 XML feed for the whole community or a single board. */

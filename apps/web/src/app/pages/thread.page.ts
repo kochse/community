@@ -18,12 +18,13 @@ import {
   type LiveEvent,
   type Poll,
   type Post,
+  type PresenceEvent,
   REACTION_EMOJI,
   type Revision,
   type Thread,
 } from "../models";
 import { Nav } from "../nav.service";
-import { connectLive } from "../ui/live";
+import { connectLive, formatTyping, type LiveConnection } from "../ui/live";
 import { parseTags } from "../ui/tags";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { Avatar } from "../ui/avatar";
@@ -140,6 +141,13 @@ const isEditable = (el: EventTarget | null) =>
           ><span class="live-dot" aria-hidden="true"></span>
           {{ live() ? t("thread.live") : t("thread.offline") }}</span
         >
+        @if (live() && presence(); as pr) {
+          @if (pr.viewers > 0) {
+            <span class="chip presence" [title]="presenceNames()">
+              {{ t("live.viewers", { n: pr.viewers }) }}
+            </span>
+          }
+        }
       </div>
 
       @if (canManage(th.authorId) || auth.isModerator()) {
@@ -393,6 +401,15 @@ const isEditable = (el: EventTarget | null) =>
         </p>
       }
 
+      @if (typingText(); as text) {
+        <p class="typing-indicator" role="status" aria-live="polite">
+          <span class="typing-dots" aria-hidden="true"
+            ><span></span><span></span><span></span
+          ></span>
+          {{ text }}
+        </p>
+      }
+
       <section id="reply" class="reply" aria-labelledby="reply-title">
         <h2 id="reply-title" class="sr-only">{{ t("thread.reply") }}</h2>
         @if (th.locked && !auth.isModerator()) {
@@ -401,7 +418,8 @@ const isEditable = (el: EventTarget | null) =>
           <form (ngSubmit)="reply()" class="form">
             <app-composer
               #replyComposer
-              [(value)]="body"
+              [value]="body()"
+              (valueChange)="onReplyInput($event)"
               [rows]="4"
               [draftKey]="'reply:' + id()"
               [submitLabel]="t('thread.postReply')"
@@ -508,20 +526,47 @@ export class ThreadPage {
     }
   }
 
+  protected readonly presence = signal<PresenceEvent | null>(null);
+  #liveConn: LiveConnection | null = null;
+  #typingExpiry: ReturnType<typeof setTimeout> | undefined;
+
+  protected readonly presenceNames = computed(() =>
+    (this.presence()?.members ?? []).map((m) => m.name).join(", "),
+  );
+  protected readonly typingText = computed(() =>
+    formatTyping(
+      (this.presence()?.typing ?? []).filter((u) => u.id !== this.#userId()).map((u) => u.name),
+    ),
+  );
+
   constructor() {
     pageTitle(() => this.thread()?.title);
     effect((onCleanup) => {
       const id = this.id();
       this.#userId(); // reload on sign-in/out: reactions and read state are per user
       untracked(() => void this.#load(id));
-      const disconnect = connectLive(
+      const conn = connectLive(
         `/api/threads/${id}/live`,
         (event) => void this.#onLive(event),
         () => void this.#refresh(),
-        (connected) => this.live.set(connected),
+        (connected) => {
+          this.live.set(connected);
+          if (!connected) this.presence.set(null);
+        },
       );
-      onCleanup(disconnect);
+      this.#liveConn = conn;
+      onCleanup(() => {
+        clearTimeout(this.#typingExpiry);
+        conn.close();
+        if (this.#liveConn === conn) this.#liveConn = null;
+      });
     });
+  }
+
+  protected onReplyInput(value: string) {
+    this.body.set(value);
+    if (value.trim()) this.#liveConn?.notifyTyping();
+    else this.#liveConn?.stopTyping();
   }
 
   async #load(id: string) {
@@ -592,6 +637,15 @@ export class ThreadPage {
         }
         case "thread-deleted":
           await this.#router.navigate(["/b", this.board()?.slug ?? ""]);
+          break;
+        case "presence":
+          this.presence.set(event);
+          clearTimeout(this.#typingExpiry);
+          if (event.typing.length) {
+            this.#typingExpiry = setTimeout(() => {
+              this.presence.update((p) => (p ? { ...p, typing: [] } : p));
+            }, 5_500);
+          }
           break;
       }
     } catch {
@@ -664,6 +718,7 @@ export class ThreadPage {
         body: this.body().trim(),
         turnstileToken: this.token() || undefined,
       });
+      this.#liveConn?.stopTyping();
       this.body.set("");
       if (this.auth.needsVerification()) this.auth.refreshMe();
       this.#upsert(post);
