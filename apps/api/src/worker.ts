@@ -251,7 +251,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
     );
 
     // Weekly (Monday morning): email digests of unread notifications, for users who opted in.
-    yield* Cloudflare.Workers.cron("41 6 * * 1", () =>
+    yield* Cloudflare.Workers.cron("41 6 * * MON", () =>
       Effect.gen(function* () {
         if (!mail) return;
         const repo = yield* repoFor("en");
@@ -266,7 +266,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
     );
 
     // Weekly (Sunday night): database backup to R2.
-    yield* Cloudflare.Workers.cron("23 2 * * 0", () =>
+    yield* Cloudflare.Workers.cron("23 2 * * SUN", () =>
       Effect.gen(function* () {
         const raw = yield* db.raw;
         const bucket = yield* backups.raw;

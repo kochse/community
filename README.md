@@ -143,7 +143,7 @@ session cookies are first-party.
 
 ## Backups
 
-Every Sunday night (cron `23 2 * * 0`) the Api worker writes each table as gzipped NDJSON to
+Every Sunday night (cron `23 2 * * SUN`; Cloudflare numbers weekdays 1–7 from Sunday, so names are used) the Api worker writes each table as gzipped NDJSON to
 the `Backups` R2 bucket under `<date>/<table>.ndjson.gz`, plus `<date>/manifest.json`, and keeps
 the newest 8. Sessions, verification codes and OAuth tokens are left out; the search index is not
 backed up (it is rebuilt from posts, as in migration `0005`).
