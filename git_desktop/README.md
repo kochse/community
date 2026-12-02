@@ -30,7 +30,7 @@ liest die App den Status neu ein.
 
 ## Voraussetzungen
 
-- Flutter 3.38 oder neuer (getestet mit 3.50.1)
+- Flutter 3.50 oder neuer (Dart 3.14; die App nutzt das Paket `material_ui`)
 - `git` im `PATH`
 - Linux: `clang cmake ninja-build pkg-config libgtk-3-dev`
 
