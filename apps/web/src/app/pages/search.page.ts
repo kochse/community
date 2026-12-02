@@ -25,7 +25,7 @@ const highlight = (excerpt: string) =>
   imports: [RouterLink, TimeAgoPipe, Avatar],
   template: `
     <nav class="crumbs">
-      <a routerLink="/">{{ t("common.boards") }}</a>
+      <a routerLink="/">boards</a>
     </nav>
     <h1>{{ t("search.title") }}</h1>
 
@@ -48,6 +48,19 @@ const highlight = (excerpt: string) =>
         />
         {{ t("search.solvedOnly") }}
       </label>
+      @if (tag()) {
+        <span class="tag active">
+          #{{ tag() }}
+          <button
+            type="button"
+            class="link"
+            [attr.aria-label]="t('search.clearTag')"
+            (click)="setFilter({ tag: null })"
+          >
+            ✕
+          </button>
+        </span>
+      }
       @if (author()) {
         <span class="chip">
           {{ t("search.byAuthor", { name: authorName() || author()! }) }}
@@ -111,6 +124,7 @@ export class SearchPage {
   readonly author = input<string>();
   readonly authorName = input<string>();
   readonly solved = input<string>();
+  readonly tag = input<string>();
 
   protected readonly boards = this.#api.boards();
   protected readonly results = this.#api.search(
@@ -118,6 +132,7 @@ export class SearchPage {
       q: this.q(),
       board: this.board(),
       author: this.author(),
+      tag: this.tag(),
       solved: this.solved() === "true",
     })),
   );

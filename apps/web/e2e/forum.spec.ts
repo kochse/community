@@ -13,7 +13,7 @@ test.beforeEach(async ({ page, request }) => {
 test("pinned and solved threads are marked, and pages have titles", async ({ page }) => {
   await page.goto("/b/general");
   await expect(page.locator("app-thread-row").first()).toContainText("Welcome & community rules");
-  await expect(page.locator("app-thread-row").first()).toContainText("📌");
+  await expect(page.locator("app-thread-row").first()).toContainText("Pinned");
   await expect(page).toHaveTitle("General · Community");
   await page.goto("/b/help");
   await expect(page.getByText("✓ Solved")).toBeVisible();
@@ -55,9 +55,9 @@ test("replying: mention autocomplete, quoting, drafts, follow", async ({ page })
   await expect(page.locator("#reply textarea")).toHaveValue("");
 
   // Bob is following (he posted); unfollow and follow again.
-  await page.getByRole("button", { name: "🔕 Unfollow" }).click();
-  await page.getByRole("button", { name: "🔔 Follow" }).click();
-  await expect(page.getByRole("button", { name: "🔕 Unfollow" })).toBeVisible();
+  await page.getByRole("button", { name: "Unfollow" }).click();
+  await page.getByRole("button", { name: "Follow" }).click();
+  await expect(page.getByRole("button", { name: "Unfollow" })).toBeVisible();
 
   // Alice was mentioned.
   await login(page, "alice", "/notifications");

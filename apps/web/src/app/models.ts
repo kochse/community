@@ -26,6 +26,69 @@ export interface Thread {
   lastReadAt: string | null;
   /** Whether the signed-in viewer gets notified about new posts. */
   subscribed: boolean;
+  tags: string[];
+  hasPoll: boolean;
+}
+
+export interface TagCount {
+  tag: string;
+  count: number;
+}
+
+export interface PollOption {
+  id: string;
+  label: string;
+  votes: number;
+}
+
+export interface Poll {
+  question: string;
+  multiple: boolean;
+  closed: boolean;
+  options: PollOption[];
+  myVotes: string[];
+  voters: number;
+}
+
+export interface Revision {
+  body: string;
+  replacedAt: string;
+  editorName: string | null;
+}
+
+export interface ModLogEntry {
+  id: string;
+  actorId: string | null;
+  actorName: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface Message {
+  id: string;
+  conversationId: string;
+  authorId: string | null;
+  author: string;
+  authorImage: string | null;
+  body: string;
+  createdAt: string;
+}
+
+export interface Conversation {
+  id: string;
+  other: PublicUser | null;
+  lastMessage: string;
+  lastMessageAt: string;
+  unread: boolean;
+}
+
+export interface ConversationPage {
+  conversation: Conversation;
+  messages: Message[];
+  nextCursor: string | null;
 }
 
 export interface Reaction {
@@ -51,6 +114,7 @@ export interface BoardWithThreads {
   pinned: Thread[];
   threads: Thread[];
   nextCursor: string | null;
+  tags: TagCount[];
 }
 
 export interface ThreadWithPosts {
@@ -58,6 +122,7 @@ export interface ThreadWithPosts {
   thread: Thread;
   posts: Post[];
   nextCursor: string | null;
+  poll: Poll | null;
 }
 
 export interface PostRef {
@@ -106,6 +171,8 @@ export interface Me {
   postCount: number;
   ban: Ban | null;
   emailDigest: boolean;
+  handle: string;
+  unreadMessages: number;
 }
 
 export interface PublicUser {
@@ -121,6 +188,8 @@ export interface UserProfile {
   user: PublicUser;
   /** Only shown to moderators. */
   ban: Ban | null;
+  /** Whether the signed-in viewer blocked this user. */
+  blocked: boolean;
   threadCount: number;
   postCount: number;
   threads: Thread[];
@@ -154,6 +223,7 @@ export type LiveEvent =
   | { type: "post"; postId: string }
   | { type: "post-deleted"; postId: string }
   | { type: "thread" }
-  | { type: "thread-deleted" };
+  | { type: "thread-deleted" }
+  | { type: "message"; messageId: string };
 
 export const REACTION_EMOJI = ["👍", "❤️", "🎉", "😄", "🤔", "👀"] as const;

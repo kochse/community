@@ -51,7 +51,7 @@ const base64UrlToBytes = (text: string) => {
   imports: [RouterLink, FormsModule, Avatar],
   template: `
     <nav class="crumbs">
-      <a routerLink="/">{{ t("common.boards") }}</a>
+      <a routerLink="/">boards</a>
     </nav>
 
     @if (deleted()) {
@@ -77,8 +77,11 @@ const base64UrlToBytes = (text: string) => {
         <div class="profile-title">
           <h1>{{ user.name }}</h1>
           <p class="muted">{{ user.email }}</p>
-          <p>
+          <p class="actions">
             <a [routerLink]="['/u', user.id]">{{ t("profile.viewPublic") }}</a>
+            <button type="button" class="link" (click)="auth.signOut()">
+              {{ t("app.signOut") }}
+            </button>
           </p>
         </div>
       </header>
@@ -93,10 +96,31 @@ const base64UrlToBytes = (text: string) => {
             >{{ t("profile.name") }}
             <input name="name" [(ngModel)]="name" required maxlength="80" />
           </label>
+          <label
+            >{{ t("profile.handle") }}
+            <span class="handle-field">
+              <span aria-hidden="true">&#64;</span>
+              <input
+                name="handle"
+                [(ngModel)]="handle"
+                pattern="[A-Za-z0-9_]{3,30}"
+                maxlength="30"
+                autocomplete="off"
+              />
+            </span>
+            <span class="muted">{{ t("profile.handleHint") }}</span>
+          </label>
           @if (saveError()) {
             <p class="error">{{ saveError() }}</p>
           }
-          <button type="submit" [disabled]="saving() || !name.trim() || name.trim() === user.name">
+          <button
+            type="submit"
+            [disabled]="
+              saving() ||
+              !name.trim() ||
+              (name.trim() === user.name && handle === auth.me()?.handle)
+            "
+          >
             {{ saved() ? t("common.saved") : t("common.save") }}
           </button>
         </form>
@@ -188,6 +212,7 @@ export class ProfilePage {
   protected readonly t = inject(I18n).t;
 
   protected name = "";
+  protected handle = "";
   protected readonly saving = signal(false);
   protected readonly saved = signal(false);
   protected readonly saveError = signal("");
@@ -205,6 +230,8 @@ export class ProfilePage {
     effect(() => {
       const user = this.auth.user();
       if (user) this.name = user.name;
+      const handle = this.auth.me()?.handle;
+      if (handle) this.handle = handle;
     });
     void this.#checkPush();
   }
@@ -224,7 +251,12 @@ export class ProfilePage {
     this.saved.set(false);
     this.saveError.set("");
     try {
-      await this.auth.updateName(this.name.trim());
+      const user = this.auth.user()!;
+      if (this.name.trim() !== user.name) await this.auth.updateName(this.name.trim());
+      if (this.handle && this.handle !== this.auth.me()?.handle) {
+        await this.#api.updateSettings({ handle: this.handle });
+        this.auth.refreshMe();
+      }
       this.saved.set(true);
     } catch (err) {
       this.saveError.set(errorMessage(err));

@@ -6,14 +6,20 @@ import type {
   Ban,
   Board,
   ClientConfig,
+  Conversation,
+  ConversationPage,
   Me,
+  Message,
+  ModLogEntry,
   BoardWithThreads,
   Notification,
+  Poll,
   Post,
   PostRef,
   PublicUser,
   Reaction,
   Report,
+  Revision,
   Stats,
   Thread,
   ThreadWithPosts,
@@ -31,8 +37,11 @@ export class Api {
     return httpResource<Board[]>(() => `/api/boards`);
   }
 
-  board(slug: string, cursor?: string | null) {
-    return this.#get<BoardWithThreads>(`/api/boards/${slug}`, page(cursor));
+  board(slug: string, cursor?: string | null, tag?: string | null) {
+    const params: Record<string, string> = {};
+    if (cursor) params["cursor"] = cursor;
+    if (tag) params["tag"] = tag;
+    return this.#get<BoardWithThreads>(`/api/boards/${slug}`, { params });
   }
 
   thread(id: string, cursor?: string | null) {
@@ -51,13 +60,16 @@ export class Api {
     return this.#get<PublicUser[]>(`/api/users`, { params: { q } });
   }
 
-  search(filters: Signal<{ q: string; board?: string; author?: string; solved?: boolean }>) {
+  search(
+    filters: Signal<{ q: string; board?: string; author?: string; tag?: string; solved?: boolean }>,
+  ) {
     return httpResource<PostRef[]>(() => {
       const f = filters();
       if (!f.q.trim()) return undefined;
       const params: Record<string, string> = { q: f.q };
       if (f.board) params["board"] = f.board;
       if (f.author) params["author"] = f.author;
+      if (f.tag) params["tag"] = f.tag;
       if (f.solved) params["solved"] = "true";
       return { url: `/api/search`, params };
     });
@@ -97,7 +109,49 @@ export class Api {
     return firstValueFrom(this.#http.delete<void>(`/api/users/${userId}/ban`));
   }
 
-  updateSettings(input: { emailDigest?: boolean }) {
+  vote(threadId: string, optionIds: string[]) {
+    return firstValueFrom(
+      this.#http.put<Poll>(`/api/threads/${threadId}/poll/vote`, { optionIds }),
+    );
+  }
+
+  closePoll(threadId: string, closed: boolean) {
+    return firstValueFrom(this.#http.patch<Poll>(`/api/threads/${threadId}/poll`, { closed }));
+  }
+
+  revisions(postId: string) {
+    return this.#get<Revision[]>(`/api/posts/${postId}/revisions`);
+  }
+
+  block(userId: string, blocked: boolean) {
+    return firstValueFrom(this.#http.put<void>(`/api/users/${userId}/block`, { blocked }));
+  }
+
+  conversations() {
+    return httpResource<Conversation[]>(() => `/api/conversations`);
+  }
+
+  conversation(id: string, cursor?: string | null) {
+    return this.#get<ConversationPage>(`/api/conversations/${id}`, page(cursor));
+  }
+
+  startConversation(userId: string, body: string) {
+    return firstValueFrom(
+      this.#http.post<ConversationPage>(`/api/conversations`, { userId, body }),
+    );
+  }
+
+  sendMessage(conversationId: string, body: string) {
+    return firstValueFrom(
+      this.#http.post<Message>(`/api/conversations/${conversationId}/messages`, { body }),
+    );
+  }
+
+  modLog() {
+    return httpResource<ModLogEntry[]>(() => `/api/admin/log`);
+  }
+
+  updateSettings(input: { emailDigest?: boolean; handle?: string }) {
     return firstValueFrom(this.#http.patch<Me>(`/api/me/settings`, input));
   }
 
@@ -131,11 +185,20 @@ export class Api {
     return firstValueFrom(this.#http.post<Board>(`/api/boards`, input));
   }
 
-  createThread(slug: string, input: { title: string; body: string; turnstileToken?: string }) {
+  createThread(
+    slug: string,
+    input: {
+      title: string;
+      body: string;
+      turnstileToken?: string;
+      tags?: string[];
+      poll?: { question: string; options: string[]; multiple: boolean };
+    },
+  ) {
     return firstValueFrom(this.#http.post<Thread>(`/api/boards/${slug}/threads`, input));
   }
 
-  updateThread(id: string, input: { title: string }) {
+  updateThread(id: string, input: { title?: string; tags?: string[] }) {
     return firstValueFrom(this.#http.patch<Thread>(`/api/threads/${id}`, input));
   }
 
@@ -194,24 +257,23 @@ export class Api {
   }
 }
 
+/** The server's message (already in the UI language), else a generic one by status. */
 export function errorMessage(err: unknown): string {
   if (err instanceof HttpErrorResponse) {
     const body = err.error as { message?: string } | null;
-    const byStatus: Record<number, Parameters<typeof t>[0]> = {
+    if (body?.message) return body.message;
+    const byStatus: Record<
+      number,
+      "error.400" | "error.401" | "error.403" | "error.404" | "error.429"
+    > = {
       400: "error.400",
       401: "error.401",
       403: "error.403",
       404: "error.404",
       429: "error.429",
     };
-    // Server messages are English; elsewhere prefer the translated generic message,
-    // except for 400s and 403s whose detail (validation, bans) matters.
     const key = byStatus[err.status];
-    if (body?.message && (document.documentElement.lang === "en" || !key || err.status === 403)) {
-      return body.message;
-    }
-    if (key) return t(key as "error.400");
-    return body?.message ?? t("common.error");
+    return key ? t(key) : t("common.error");
   }
   return err instanceof Error ? err.message : String(err);
 }

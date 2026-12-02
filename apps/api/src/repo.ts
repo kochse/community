@@ -290,8 +290,18 @@ export interface RepoOptions {
 
 const q = <A>(f: () => Promise<A>) => Effect.promise(f);
 
+/**
+ * The current time as ISO text, strictly increasing within this isolate, so rows written in the
+ * same millisecond (a thread and its first reply) still sort in the order they were written.
+ */
+let lastNow = 0;
+const monotonicNow = () => {
+  lastNow = Math.max(Date.now(), lastNow + 1);
+  return new Date(lastNow).toISOString();
+};
+
 export const makeRepo = (db: D1Like, options: RepoOptions) => {
-  const now = options.now ?? (() => new Date().toISOString());
+  const now = options.now ?? monotonicNow;
   const newId = options.newId ?? (() => crypto.randomUUID());
   const m: Messages = messages(options.lang ?? "en");
 

@@ -3,7 +3,7 @@ import { Component, inject, signal } from "@angular/core";
 import { RouterLink } from "@angular/router";
 import { Api, errorMessage } from "../api.service";
 import { Auth } from "../auth.service";
-import { I18n } from "../i18n";
+import { hasKey, I18n } from "../i18n";
 import type { Report } from "../models";
 import { TimeAgoPipe } from "../time-ago.pipe";
 import { pageTitle } from "../ui/title";
@@ -13,7 +13,7 @@ import { pageTitle } from "../ui/title";
   imports: [RouterLink, TimeAgoPipe],
   template: `
     <nav class="crumbs">
-      <a routerLink="/">{{ t("common.boards") }}</a>
+      <a routerLink="/">boards</a>
     </nav>
     <div class="page-head">
       <h1>{{ t("mod.title") }}</h1>
@@ -62,6 +62,51 @@ import { pageTitle } from "../ui/title";
         }
       </ul>
     }
+
+    @if (auth.isModerator()) {
+      <h2>{{ t("log.title") }}</h2>
+      @if (log.hasValue()) {
+        <div class="list table-scroll">
+          <table class="log-table">
+            <thead>
+              <tr>
+                <th scope="col">{{ t("log.when") }}</th>
+                <th scope="col">{{ t("log.who") }}</th>
+                <th scope="col">{{ t("log.what") }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (e of log.value(); track e.id) {
+                <tr>
+                  <td class="when">{{ e.createdAt | timeAgo }}</td>
+                  <td>
+                    @if (e.actorId) {
+                      <a [routerLink]="['/u', e.actorId]">{{ e.actorName }}</a>
+                    } @else {
+                      {{ e.actorName }}
+                    }
+                  </td>
+                  <td>
+                    <strong>{{ actionLabel(e.action) }}</strong>
+                    @if (e.targetType === "thread") {
+                      · <a [routerLink]="['/t', e.targetId]">{{ e.summary }}</a>
+                    } @else if (e.targetType === "user") {
+                      · <a [routerLink]="['/u', e.targetId]">{{ e.summary }}</a>
+                    } @else if (e.summary) {
+                      · <span class="muted">{{ e.summary }}</span>
+                    }
+                  </td>
+                </tr>
+              } @empty {
+                <tr>
+                  <td colspan="3" class="muted">{{ t("log.empty") }}</td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      }
+    }
   `,
 })
 export class ModPage {
@@ -69,6 +114,12 @@ export class ModPage {
   protected readonly auth = inject(Auth);
   protected readonly t = inject(I18n).t;
   protected readonly reports = this.#api.reports();
+  protected readonly log = this.#api.modLog();
+
+  protected actionLabel(action: string) {
+    const key = `log.${action}`;
+    return hasKey(key) ? this.t(key as "log.title") : action;
+  }
   protected readonly error = signal("");
 
   constructor() {
@@ -80,6 +131,7 @@ export class ModPage {
     try {
       await action();
       this.reports.reload();
+      this.log.reload();
     } catch (err) {
       this.error.set(errorMessage(err));
     }

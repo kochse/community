@@ -24,7 +24,7 @@ const niceMax = (n: number) => {
   imports: [RouterLink],
   template: `
     <nav class="crumbs">
-      <a routerLink="/">{{ t("common.boards") }}</a> /
+      <a routerLink="/">boards</a> /
       <a routerLink="/mod">{{ t("mod.title") }}</a>
     </nav>
     <h1>{{ t("admin.title") }}</h1>
@@ -65,7 +65,7 @@ const niceMax = (n: number) => {
 
       <section class="card">
         <h2>{{ t("admin.postsPerDay") }}</h2>
-        <div class="chart" role="img" [attr.aria-label]="t('admin.postsPerDay')">
+        <div class="chart" role="group" [attr.aria-label]="t('admin.postsPerDay')">
           <div class="chart-axis">
             <span>{{ max() }}</span>
             <span>{{ max() / 2 }}</span>

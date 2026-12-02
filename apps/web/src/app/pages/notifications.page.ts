@@ -12,7 +12,7 @@ import { pageTitle } from "../ui/title";
   imports: [RouterLink, TimeAgoPipe, Avatar],
   template: `
     <nav class="crumbs">
-      <a routerLink="/">{{ t("common.boards") }}</a>
+      <a routerLink="/">boards</a>
     </nav>
     <div class="page-head">
       <h1>{{ t("notifications.title") }}</h1>
