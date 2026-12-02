@@ -386,6 +386,18 @@ const en = {
   "live.typingTwo": (p: { a: string; b: string }) => `${p.a} and ${p.b} are typing…`,
   "live.typingMany": (p: { a: string; b: string; n: number }) =>
     `${p.a}, ${p.b} and ${p.n} ${p.n === 1 ? "other" : "others"} are typing…`,
+
+  // Move & merge threads
+  "thread.move": "Move",
+  "thread.moveTo": "Move to board",
+  "thread.merge": "Merge",
+  "thread.mergeInto": "Merge into thread",
+  "thread.mergeSelect": "Choose a thread…",
+  "thread.mergePlaceholder": "Or paste a thread URL or ID",
+  "thread.confirmMerge":
+    "Move all posts from this thread into the target thread and delete this thread?",
+  "log.thread.move": "moved a thread",
+  "log.thread.merge": "merged threads",
 };
 
 export type Key = keyof typeof en;
@@ -756,6 +768,16 @@ const de: { [K in Key]: Entry<K> } = {
   "live.typingTwo": (p) => `${p.a} und ${p.b} tippen gerade…`,
   "live.typingMany": (p) =>
     `${p.a}, ${p.b} und ${p.n} ${p.n === 1 ? "weitere Person" : "weitere"} tippen gerade…`,
+  "thread.move": "Verschieben",
+  "thread.moveTo": "In Board verschieben",
+  "thread.merge": "Zusammenführen",
+  "thread.mergeInto": "Zusammenführen mit Thread",
+  "thread.mergeSelect": "Thread auswählen…",
+  "thread.mergePlaceholder": "Oder Thread-URL oder ID einfügen",
+  "thread.confirmMerge":
+    "Alle Beiträge dieses Threads in den Ziel-Thread verschieben und diesen Thread löschen?",
+  "log.thread.move": "hat einen Thread verschoben",
+  "log.thread.merge": "hat Threads zusammengeführt",
 };
 
 const dictionaries: Record<Lang, { [K in Key]: Entry<K> }> = { en, de };

@@ -268,6 +268,23 @@ export const makeApiLayer = <R>(deps: ApiDeps<R>) => {
           return thread;
         }),
       )
+      .handle("move", ({ params, payload, request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          const thread = yield* repo.moveThread(user, params.id, payload.boardSlug);
+          yield* deps.broadcast(thread.id, { type: "thread" });
+          return thread;
+        }),
+      )
+      .handle("merge", ({ params, payload, request }) =>
+        Effect.gen(function* () {
+          const { repo, user } = yield* signedIn(request);
+          const target = yield* repo.mergeThread(user, params.id, payload.targetThreadId);
+          yield* deps.broadcast(params.id, { type: "thread-deleted" });
+          yield* deps.broadcast(target.id, { type: "thread" });
+          return target;
+        }),
+      )
       .handle("subscribe", ({ params, payload, request }) =>
         Effect.gen(function* () {
           const { repo, user } = yield* signedIn(request);

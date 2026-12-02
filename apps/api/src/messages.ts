@@ -45,6 +45,7 @@ const en = {
   websocketExpected: "Expected a WebSocket upgrade.",
   onboardingRequired: "Please confirm the house rules first (Welcome page).",
   messageNotFound: "Message not found.",
+  cannotMergeSelf: "Cannot merge a thread into itself.",
 };
 
 type Key = keyof typeof en;
@@ -93,6 +94,7 @@ const de: { [K in Key]: Entry<K> } = {
   websocketExpected: "WebSocket-Upgrade erwartet.",
   onboardingRequired: "Bitte bestätige zuerst die Hausregeln (Willkommensseite).",
   messageNotFound: "Nachricht nicht gefunden.",
+  cannotMergeSelf: "Ein Thread kann nicht mit sich selbst zusammengeführt werden.",
 };
 
 const dictionaries: Record<Lang, { [K in Key]: Entry<K> }> = { en, de };

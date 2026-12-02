@@ -456,6 +456,22 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
     }),
   )
   .add(
+    HttpApiEndpoint.post("move", "/api/threads/:id/move", {
+      params: IdParam,
+      payload: Schema.Struct({ boardSlug: Slug }),
+      success: Thread,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("merge", "/api/threads/:id/merge", {
+      params: IdParam,
+      payload: Schema.Struct({ targetThreadId: Schema.String }),
+      success: Thread,
+      error: [NotFound, BadRequest, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
     HttpApiEndpoint.put("subscribe", "/api/threads/:id/subscription", {
       params: IdParam,
       payload: Schema.Struct({ subscribed: Schema.Boolean }),
