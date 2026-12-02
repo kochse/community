@@ -32,9 +32,9 @@ import { Auth } from "../auth.service";
       </ul>
     }
 
-    <details class="card">
-      <summary>Create a board</summary>
-      @if (auth.user()) {
+    @if (auth.isAdmin()) {
+      <details class="card">
+        <summary>Create a board</summary>
         <form (ngSubmit)="create()" class="form">
           <label>Name <input name="name" [(ngModel)]="name" required maxlength="80" /></label>
           <label
@@ -53,13 +53,8 @@ import { Auth } from "../auth.service";
           }
           <button type="submit" [disabled]="busy()">Create board</button>
         </form>
-      } @else {
-        <p class="muted">
-          <button type="button" (click)="auth.signInWithGoogle()">Sign in with Google</button>
-          to create a board.
-        </p>
-      }
-    </details>
+      </details>
+    }
   `,
 })
 export class BoardsPage {

@@ -6,7 +6,7 @@ const url = (process.env.API_URL ?? "http://localhost:1337").replace(/\/$/, "");
 writeFileSync(
   new URL("../proxy.conf.json", import.meta.url),
   JSON.stringify(
-    { "/api": { target: url, secure: false, changeOrigin: true, xfwd: true } },
+    { "/api": { target: url, secure: false, changeOrigin: true, xfwd: true, ws: true } },
     null,
     2,
   ) + "\n",

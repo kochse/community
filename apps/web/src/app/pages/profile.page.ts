@@ -70,6 +70,7 @@ async function toSquareWebp(file: File): Promise<Blob> {
         <div class="profile-title">
           <h1>{{ user.name }}</h1>
           <p class="muted">{{ user.email }}</p>
+          <p><a [routerLink]="['/u', user.id]">View public profile</a></p>
         </div>
       </header>
       @if (uploadError()) {

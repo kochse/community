@@ -1,6 +1,7 @@
 import { HttpClient, httpResource } from "@angular/common/http";
-import { Injectable, computed, inject } from "@angular/core";
+import { DestroyRef, Injectable, computed, inject } from "@angular/core";
 import { firstValueFrom } from "rxjs";
+import type { Me } from "./models";
 
 export interface User {
   id: string;
@@ -23,6 +24,27 @@ export class Auth {
 
   readonly user = computed(() => (this.#session.hasValue() ? this.#session.value()?.user : null));
   readonly loading = this.#session.isLoading;
+
+  /** Role and unread count for the signed-in user. */
+  readonly #me = httpResource<Me | null>(() => (this.user() ? "/api/me" : undefined));
+  readonly role = computed(() => (this.#me.hasValue() ? (this.#me.value()?.role ?? null) : null));
+  readonly isModerator = computed(() => this.role() === "moderator" || this.role() === "admin");
+  readonly isAdmin = computed(() => this.role() === "admin");
+  readonly unreadNotifications = computed(() =>
+    this.#me.hasValue() ? (this.#me.value()?.unreadNotifications ?? 0) : 0,
+  );
+
+  constructor() {
+    // Keep the notification count fresh.
+    const timer = setInterval(() => {
+      if (this.user() && document.visibilityState === "visible") this.#me.reload();
+    }, 60_000);
+    inject(DestroyRef).onDestroy(() => clearInterval(timer));
+  }
+
+  refreshMe() {
+    this.#me.reload();
+  }
 
   async signInWithGoogle() {
     const res = await firstValueFrom(
