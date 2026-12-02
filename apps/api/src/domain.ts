@@ -6,7 +6,15 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 const Name = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80));
 const Title = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200));
 const Body = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(10_000));
+const Reason = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500));
 const Slug = Schema.String.pipe(Schema.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{1,39}$/)));
+
+/** Reactions a post can get. */
+export const REACTION_EMOJI = ["👍", "❤️", "🎉", "😄", "🤔", "👀"] as const;
+export const Emoji = Schema.Literals(REACTION_EMOJI);
+
+export const Role = Schema.Literals(["member", "moderator", "admin"]);
+export type Role = typeof Role.Type;
 
 export class Board extends Schema.Class<Board>("Board")({
   id: Schema.String,
@@ -21,31 +29,114 @@ export class Thread extends Schema.Class<Thread>("Thread")({
   id: Schema.String,
   boardId: Schema.String,
   title: Schema.String,
+  authorId: Schema.NullOr(Schema.String),
   author: Schema.String,
   authorImage: Schema.NullOr(Schema.String),
   createdAt: Schema.String,
   lastPostAt: Schema.String,
   postCount: Schema.Number,
+  pinned: Schema.Boolean,
+  locked: Schema.Boolean,
+  solvedPostId: Schema.NullOr(Schema.String),
+  /** When the signed-in viewer last read this thread; `null` if never (or signed out). */
+  lastReadAt: Schema.NullOr(Schema.String),
+}) {}
+
+export class Reaction extends Schema.Class<Reaction>("Reaction")({
+  emoji: Schema.String,
+  count: Schema.Number,
+  /** Whether the signed-in viewer reacted with this emoji. */
+  mine: Schema.Boolean,
 }) {}
 
 export class Post extends Schema.Class<Post>("Post")({
   id: Schema.String,
   threadId: Schema.String,
+  authorId: Schema.NullOr(Schema.String),
   author: Schema.String,
   authorImage: Schema.NullOr(Schema.String),
   body: Schema.String,
   createdAt: Schema.String,
+  editedAt: Schema.NullOr(Schema.String),
+  reactions: Schema.Array(Reaction),
 }) {}
 
 export class BoardWithThreads extends Schema.Class<BoardWithThreads>("BoardWithThreads")({
   board: Board,
+  /** Pinned threads, only on the first page. */
+  pinned: Schema.Array(Thread),
   threads: Schema.Array(Thread),
+  nextCursor: Schema.NullOr(Schema.String),
 }) {}
 
 export class ThreadWithPosts extends Schema.Class<ThreadWithPosts>("ThreadWithPosts")({
   board: Board,
   thread: Thread,
   posts: Schema.Array(Post),
+  nextCursor: Schema.NullOr(Schema.String),
+}) {}
+
+/** A post shown out of its thread: search results, profiles, reports. */
+export class PostRef extends Schema.Class<PostRef>("PostRef")({
+  postId: Schema.String,
+  threadId: Schema.String,
+  threadTitle: Schema.String,
+  boardSlug: Schema.String,
+  boardName: Schema.String,
+  authorId: Schema.NullOr(Schema.String),
+  author: Schema.String,
+  authorImage: Schema.NullOr(Schema.String),
+  /** Plain text. In search results, matches are wrapped in \u0002 … \u0003. */
+  excerpt: Schema.String,
+  createdAt: Schema.String,
+}) {}
+
+export class Me extends Schema.Class<Me>("Me")({
+  id: Schema.String,
+  name: Schema.String,
+  email: Schema.String,
+  image: Schema.NullOr(Schema.String),
+  role: Role,
+  unreadNotifications: Schema.Number,
+}) {}
+
+export class PublicUser extends Schema.Class<PublicUser>("PublicUser")({
+  id: Schema.String,
+  name: Schema.String,
+  handle: Schema.String,
+  image: Schema.NullOr(Schema.String),
+  role: Role,
+  createdAt: Schema.String,
+}) {}
+
+export class UserProfile extends Schema.Class<UserProfile>("UserProfile")({
+  user: PublicUser,
+  threadCount: Schema.Number,
+  postCount: Schema.Number,
+  threads: Schema.Array(Thread),
+  posts: Schema.Array(PostRef),
+}) {}
+
+export class Notification extends Schema.Class<Notification>("Notification")({
+  id: Schema.String,
+  kind: Schema.Literals(["mention", "reply"]),
+  actorId: Schema.NullOr(Schema.String),
+  actorName: Schema.NullOr(Schema.String),
+  actorImage: Schema.NullOr(Schema.String),
+  threadId: Schema.String,
+  threadTitle: Schema.String,
+  postId: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  readAt: Schema.NullOr(Schema.String),
+}) {}
+
+export class Report extends Schema.Class<Report>("Report")({
+  id: Schema.String,
+  reason: Schema.String,
+  createdAt: Schema.String,
+  reporterId: Schema.String,
+  reporterName: Schema.String,
+  post: PostRef,
 }) {}
 
 export class NotFound extends Schema.TaggedError<NotFound>()(
@@ -54,10 +145,22 @@ export class NotFound extends Schema.TaggedError<NotFound>()(
   { httpApiStatus: 404 },
 ) {}
 
+export class BadRequest extends Schema.TaggedError<BadRequest>()(
+  "BadRequest",
+  { message: Schema.String },
+  { httpApiStatus: 400 },
+) {}
+
 export class Unauthorized extends Schema.TaggedError<Unauthorized>()(
   "Unauthorized",
   { message: Schema.String },
   { httpApiStatus: 401 },
+) {}
+
+export class Forbidden extends Schema.TaggedError<Forbidden>()(
+  "Forbidden",
+  { message: Schema.String },
+  { httpApiStatus: 403 },
 ) {}
 
 export class Conflict extends Schema.TaggedError<Conflict>()(
@@ -66,29 +169,40 @@ export class Conflict extends Schema.TaggedError<Conflict>()(
   { httpApiStatus: 409 },
 ) {}
 
+export class TooManyRequests extends Schema.TaggedError<TooManyRequests>()(
+  "TooManyRequests",
+  { message: Schema.String },
+  { httpApiStatus: 429 },
+) {}
+
+const IdParam = Schema.Struct({ id: Schema.String });
+const Page = Schema.Struct({ cursor: Schema.optional(Schema.String) });
+
 export class BoardsGroup extends HttpApiGroup.make("boards")
   .add(HttpApiEndpoint.get("list", "/api/boards", { success: Schema.Array(Board) }))
   .add(
     HttpApiEndpoint.get("get", "/api/boards/:slug", {
       params: Schema.Struct({ slug: Schema.String }),
+      query: Page,
       success: BoardWithThreads,
-      error: NotFound,
+      error: [NotFound, BadRequest],
     }),
   )
   .add(
     HttpApiEndpoint.post("create", "/api/boards", {
       payload: Schema.Struct({ slug: Slug, name: Name, description: Schema.String }),
       success: Board,
-      error: [Conflict, Unauthorized],
+      error: [Conflict, Unauthorized, Forbidden],
     }),
   ) {}
 
 export class ThreadsGroup extends HttpApiGroup.make("threads")
   .add(
     HttpApiEndpoint.get("get", "/api/threads/:id", {
-      params: Schema.Struct({ id: Schema.String }),
+      params: IdParam,
+      query: Page,
       success: ThreadWithPosts,
-      error: NotFound,
+      error: [NotFound, BadRequest],
     }),
   )
   .add(
@@ -96,20 +210,153 @@ export class ThreadsGroup extends HttpApiGroup.make("threads")
       params: Schema.Struct({ slug: Schema.String }),
       payload: Schema.Struct({ title: Title, body: Body }),
       success: Thread,
-      error: [NotFound, Unauthorized],
+      error: [NotFound, Unauthorized, TooManyRequests],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.patch("update", "/api/threads/:id", {
+      params: IdParam,
+      payload: Schema.Struct({ title: Title }),
+      success: Thread,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("delete", "/api/threads/:id", {
+      params: IdParam,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.patch("moderate", "/api/threads/:id/moderation", {
+      params: IdParam,
+      payload: Schema.Struct({
+        pinned: Schema.optional(Schema.Boolean),
+        locked: Schema.optional(Schema.Boolean),
+      }),
+      success: Thread,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.put("solve", "/api/threads/:id/solution", {
+      params: IdParam,
+      payload: Schema.Struct({ postId: Schema.NullOr(Schema.String) }),
+      success: Thread,
+      error: [NotFound, BadRequest, Unauthorized, Forbidden],
     }),
   ) {}
 
-export class PostsGroup extends HttpApiGroup.make("posts").add(
-  HttpApiEndpoint.post("create", "/api/threads/:id/posts", {
-    params: Schema.Struct({ id: Schema.String }),
-    payload: Schema.Struct({ body: Body }),
-    success: Post,
-    error: [NotFound, Unauthorized],
+export class PostsGroup extends HttpApiGroup.make("posts")
+  .add(
+    HttpApiEndpoint.post("create", "/api/threads/:id/posts", {
+      params: IdParam,
+      payload: Schema.Struct({ body: Body }),
+      success: Post,
+      error: [NotFound, Unauthorized, Forbidden, TooManyRequests],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("get", "/api/posts/:id", {
+      params: IdParam,
+      success: Post,
+      error: NotFound,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.patch("update", "/api/posts/:id", {
+      params: IdParam,
+      payload: Schema.Struct({ body: Body }),
+      success: Post,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("delete", "/api/posts/:id", {
+      params: IdParam,
+      error: [NotFound, BadRequest, Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("react", "/api/posts/:id/reactions", {
+      params: IdParam,
+      payload: Schema.Struct({ emoji: Emoji }),
+      success: Schema.Array(Reaction),
+      error: [NotFound, Unauthorized, TooManyRequests],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("report", "/api/posts/:id/report", {
+      params: IdParam,
+      payload: Schema.Struct({ reason: Reason }),
+      error: [NotFound, Unauthorized, TooManyRequests],
+    }),
+  ) {}
+
+export class UsersGroup extends HttpApiGroup.make("users")
+  .add(HttpApiEndpoint.get("me", "/api/me", { success: Schema.NullOr(Me) }))
+  .add(
+    HttpApiEndpoint.get("suggest", "/api/users", {
+      query: Schema.Struct({ q: Schema.String }),
+      success: Schema.Array(PublicUser),
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("get", "/api/users/:id", {
+      params: IdParam,
+      success: UserProfile,
+      error: NotFound,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.put("setRole", "/api/users/:id/role", {
+      params: IdParam,
+      payload: Schema.Struct({ role: Schema.Literals(["member", "moderator"]) }),
+      success: PublicUser,
+      error: [NotFound, BadRequest, Unauthorized, Forbidden],
+    }),
+  ) {}
+
+export class NotificationsGroup extends HttpApiGroup.make("notifications")
+  .add(
+    HttpApiEndpoint.get("list", "/api/notifications", {
+      success: Schema.Array(Notification),
+      error: Unauthorized,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("markRead", "/api/notifications/read", {
+      payload: Schema.Struct({ ids: Schema.optional(Schema.Array(Schema.String)) }),
+      error: Unauthorized,
+    }),
+  ) {}
+
+export class ReportsGroup extends HttpApiGroup.make("reports")
+  .add(
+    HttpApiEndpoint.get("list", "/api/reports", {
+      success: Schema.Array(Report),
+      error: [Unauthorized, Forbidden],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("resolve", "/api/reports/:id/resolve", {
+      params: IdParam,
+      error: [NotFound, Unauthorized, Forbidden],
+    }),
+  ) {}
+
+export class SearchGroup extends HttpApiGroup.make("search").add(
+  HttpApiEndpoint.get("search", "/api/search", {
+    query: Schema.Struct({ q: Schema.String }),
+    success: Schema.Array(PostRef),
   }),
 ) {}
 
 export class CommunityApi extends HttpApi.make("CommunityApi")
   .add(BoardsGroup)
   .add(ThreadsGroup)
-  .add(PostsGroup) {}
+  .add(PostsGroup)
+  .add(UsersGroup)
+  .add(NotificationsGroup)
+  .add(ReportsGroup)
+  .add(SearchGroup) {}

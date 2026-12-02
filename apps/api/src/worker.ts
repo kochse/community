@@ -12,18 +12,10 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Redacted from "effect/Redacted";
 import { type Auth, makeAuth } from "./auth.ts";
 import { Database } from "./database.ts";
-import { Avatars } from "./storage.ts";
-import {
-  Board,
-  BoardWithThreads,
-  CommunityApi,
-  Conflict,
-  NotFound,
-  Post,
-  Thread,
-  ThreadWithPosts,
-  Unauthorized,
-} from "./domain.ts";
+import { CommunityApi, TooManyRequests } from "./domain.ts";
+import { type LiveEvent, ThreadRoom } from "./live.ts";
+import { type Actor, type D1Like, makeRepo, requireActor } from "./repo.ts";
+import { Avatars, Uploads } from "./storage.ts";
 
 const HttpPlatformStub = Layer.succeed(HttpPlatform.HttpPlatform, {
   platform: "web",
@@ -35,75 +27,41 @@ const HttpPlatformStub = Layer.succeed(HttpPlatform.HttpPlatform, {
   fileWebResponse: () => Effect.die("HttpPlatform.fileWebResponse not supported"),
 });
 
-interface BoardRow {
-  id: string;
-  slug: string;
-  name: string;
-  description: string;
-  created_at: string;
-  thread_count: number;
-}
-interface ThreadRow {
-  id: string;
-  board_id: string;
-  title: string;
-  author: string;
-  author_image: string | null;
-  created_at: string;
-  last_post_at: string;
-  post_count: number;
-}
-interface PostRow {
-  id: string;
-  thread_id: string;
-  author: string;
-  author_image: string | null;
-  body: string;
-  created_at: string;
-}
-
-const toBoard = (r: BoardRow) =>
-  new Board({
-    id: r.id,
-    slug: r.slug,
-    name: r.name,
-    description: r.description,
-    createdAt: r.created_at,
-    threadCount: r.thread_count,
-  });
-const toThread = (r: ThreadRow) =>
-  new Thread({
-    id: r.id,
-    boardId: r.board_id,
-    title: r.title,
-    author: r.author,
-    authorImage: r.author_image,
-    createdAt: r.created_at,
-    lastPostAt: r.last_post_at,
-    postCount: r.post_count,
-  });
-const toPost = (r: PostRow) =>
-  new Post({
-    id: r.id,
-    threadId: r.thread_id,
-    author: r.author,
-    authorImage: r.author_image,
-    body: r.body,
-    createdAt: r.created_at,
-  });
-
-interface Author {
-  id: string;
-  name: string;
-  image?: string | null;
-}
-
 const json = (status: number, body: unknown) =>
   HttpServerResponse.fromWeb(Response.json(body, { status }));
 
-const THREAD_SELECT = `SELECT t.*, u.image AS author_image FROM threads t LEFT JOIN "user" u ON u.id = t.author_id`;
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const AVATAR_PREFIX = "/api/avatars/";
+const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
+const UPLOAD_PREFIX = "/api/uploads/";
+const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
+const LIVE_PATH = /^\/api\/threads\/([^/]+)\/live$/;
 
-const BOARD_SELECT = `SELECT b.*, (SELECT COUNT(*) FROM threads t WHERE t.board_id = b.id) AS thread_count FROM boards b`;
+type ImageUpload =
+  | { ok: true; body: ArrayBuffer; contentType: string }
+  | { ok: false; response: HttpServerResponse.HttpServerResponse };
+const rejectImage = (response: HttpServerResponse.HttpServerResponse): ImageUpload => ({
+  ok: false,
+  response,
+});
+
+/** Reads a raw image upload from the request body, checking type and size. */
+const readImage = (webRequest: Request, maxBytes: number) =>
+  Effect.gen(function* () {
+    const contentType = (webRequest.headers.get("content-type") ?? "").split(";")[0]!.trim();
+    if (!IMAGE_TYPES.has(contentType)) {
+      return rejectImage(json(415, { message: "Use a PNG, JPEG, WebP or GIF image." }));
+    }
+    const tooBig = json(413, { message: `Image must be ${maxBytes / 1024 / 1024} MB or smaller.` });
+    if (Number(webRequest.headers.get("content-length") ?? 0) > maxBytes) {
+      return rejectImage(tooBig);
+    }
+    const body = yield* Effect.promise(() => webRequest.arrayBuffer());
+    if (body.byteLength === 0) return rejectImage(json(400, { message: "Empty upload." }));
+    if (body.byteLength > maxBytes) return rejectImage(tooBig);
+    const accepted: ImageUpload = { ok: true, body, contentType };
+    return accepted;
+  });
 
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
@@ -111,11 +69,26 @@ export default class Api extends Cloudflare.Worker<Api>()(
   Effect.gen(function* () {
     const db = yield* Cloudflare.D1.QueryDatabase(Database);
     const avatars = yield* Cloudflare.R2.ReadWriteBucket(Avatars);
+    const uploads = yield* Cloudflare.R2.ReadWriteBucket(Uploads);
+    const rooms = yield* ThreadRoom;
+    // Writes (threads, posts, reactions, reports, uploads) per user.
+    const writeLimit = yield* Cloudflare.RateLimit("WRITE_LIMIT", {
+      namespaceId: 1001,
+      simple: { limit: 20, period: 60 },
+    });
 
     // Secrets — read from `.env` / the environment at deploy time, bound as Worker secrets.
     const authSecret = yield* Config.Redacted("BETTER_AUTH_SECRET");
     const googleClientId = yield* Config.String("GOOGLE_CLIENT_ID");
     const googleClientSecret = yield* Config.Redacted("GOOGLE_CLIENT_SECRET");
+    /** Comma-separated emails of administrators (who can create boards and appoint moderators). */
+    const adminEmails = yield* Config.String("ADMIN_EMAILS").pipe(Config.withDefault(""));
+    const admins = new Set(
+      adminEmails
+        .split(",")
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
+    );
 
     let authInstance: Auth | undefined;
     const getAuth = db.raw.pipe(
@@ -130,192 +103,229 @@ export default class Api extends Cloudflare.Worker<Api>()(
       ),
     );
 
-    /** The signed-in user, or `Unauthorized`. */
-    const requireAuthor = (
-      request: HttpServerRequest.HttpServerRequest,
-      message = "Sign in to post.",
-    ) =>
+    const getRepo = db.raw.pipe(
+      Effect.map((raw) => makeRepo(raw as unknown as D1Like, { adminEmails: admins })),
+    );
+
+    /** The signed-in user, if any. */
+    const viewerOf = (headers: Headers) =>
       Effect.gen(function* () {
         const betterAuth = yield* getAuth;
-        const session = yield* Effect.promise(() =>
-          betterAuth.api.getSession({ headers: new Headers(request.headers) }),
-        );
-        if (!session) {
-          return yield* Effect.fail(new Unauthorized({ message }));
-        }
-        return session.user;
+        const session = yield* Effect.promise(() => betterAuth.api.getSession({ headers }));
+        return session ? (session.user satisfies Actor as Actor) : null;
       });
+    const viewer = (request: HttpServerRequest.HttpServerRequest) =>
+      viewerOf(new Headers(request.headers));
+    const actor = (request: HttpServerRequest.HttpServerRequest, message?: string) =>
+      viewer(request).pipe(Effect.flatMap((v) => requireActor(v, message)));
 
-    const findBoard = (slug: string) =>
-      db
-        .prepare(`${BOARD_SELECT} WHERE b.slug = ?`)
-        .bind(slug)
-        .first<BoardRow>()
-        .pipe(
-          Effect.flatMap((row) =>
-            row
-              ? Effect.succeed(toBoard(row))
-              : Effect.fail(new NotFound({ message: `Board "${slug}" not found` })),
-          ),
-        );
+    /** Counts a write against the user's budget. Fails open if the limiter itself errors. */
+    const allowWrite = (user: Actor) =>
+      writeLimit.limit({ key: user.id }).pipe(
+        Effect.orElseSucceed(() => ({ success: true })),
+        Effect.flatMap(({ success }) =>
+          success
+            ? Effect.void
+            : Effect.fail(new TooManyRequests({ message: "Slow down — try again in a minute." })),
+        ),
+      );
 
-    const findThread = (id: string) =>
-      db
-        .prepare(`${THREAD_SELECT} WHERE t.id = ?`)
-        .bind(id)
-        .first<ThreadRow>()
-        .pipe(
-          Effect.flatMap((row) =>
-            row
-              ? Effect.succeed(toThread(row))
-              : Effect.fail(new NotFound({ message: `Thread "${id}" not found` })),
-          ),
-        );
-
-    const insertPost = (threadId: string, author: Author, body: string) =>
-      Effect.gen(function* () {
-        const now = new Date().toISOString();
-        const post = new Post({
-          id: crypto.randomUUID(),
-          threadId,
-          author: author.name,
-          authorImage: author.image ?? null,
-          body,
-          createdAt: now,
-        });
-        yield* db.batch([
-          db
-            .prepare(
-              `INSERT INTO posts (id, thread_id, author, author_id, body, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-            )
-            .bind(post.id, threadId, author.name, author.id, body, now),
-          db
-            .prepare(
-              `UPDATE threads SET post_count = post_count + 1, last_post_at = ? WHERE id = ?`,
-            )
-            .bind(now, threadId),
-        ]);
-        return post;
-      });
+    /** Tells everyone watching a thread that something changed. Best effort. */
+    const broadcast = (threadId: string, event: LiveEvent) =>
+      rooms.getByName(threadId).broadcast(event).pipe(Effect.ignore);
 
     const boards = HttpApiBuilder.group(CommunityApi, "boards", (h) =>
       h
-        .handle("list", () =>
-          db
-            .prepare(`${BOARD_SELECT} ORDER BY b.name`)
-            .all<BoardRow>()
-            .pipe(Effect.map((r) => r.results.map(toBoard))),
-        )
-        .handle("get", ({ params }) =>
+        .handle("list", () => getRepo.pipe(Effect.flatMap((repo) => repo.listBoards())))
+        .handle("get", ({ params, query, request }) =>
           Effect.gen(function* () {
-            const board = yield* findBoard(params.slug);
-            const rows = yield* db
-              .prepare(
-                `${THREAD_SELECT} WHERE t.board_id = ? ORDER BY t.last_post_at DESC LIMIT 100`,
-              )
-              .bind(board.id)
-              .all<ThreadRow>();
-            return new BoardWithThreads({ board, threads: rows.results.map(toThread) });
+            const repo = yield* getRepo;
+            return yield* repo.getBoard(params.slug, yield* viewer(request), query.cursor);
           }),
         )
         .handle("create", ({ payload, request }) =>
           Effect.gen(function* () {
-            yield* requireAuthor(request, "Sign in to create a board.");
-            const existing = yield* db
-              .prepare(`SELECT id FROM boards WHERE slug = ?`)
-              .bind(payload.slug)
-              .first();
-            if (existing) {
-              return yield* Effect.fail(
-                new Conflict({ message: `Board "${payload.slug}" already exists` }),
-              );
-            }
-            const board = new Board({
-              id: crypto.randomUUID(),
-              slug: payload.slug,
-              name: payload.name,
-              description: payload.description,
-              createdAt: new Date().toISOString(),
-              threadCount: 0,
-            });
-            yield* db
-              .prepare(
-                `INSERT INTO boards (id, slug, name, description, created_at) VALUES (?, ?, ?, ?, ?)`,
-              )
-              .bind(board.id, board.slug, board.name, board.description, board.createdAt)
-              .run();
-            return board;
+            const user = yield* actor(request, "Sign in to create a board.");
+            return yield* (yield* getRepo).createBoard(user, payload);
           }),
         ),
     );
 
     const threads = HttpApiBuilder.group(CommunityApi, "threads", (h) =>
       h
-        .handle("get", ({ params }) =>
+        .handle("get", ({ params, query, request }) =>
           Effect.gen(function* () {
-            const thread = yield* findThread(params.id);
-            const board = yield* db
-              .prepare(`${BOARD_SELECT} WHERE b.id = ?`)
-              .bind(thread.boardId)
-              .first<BoardRow>();
-            const posts = yield* db
-              .prepare(
-                `SELECT p.*, u.image AS author_image FROM posts p LEFT JOIN "user" u ON u.id = p.author_id WHERE p.thread_id = ? ORDER BY p.created_at`,
-              )
-              .bind(thread.id)
-              .all<PostRow>();
-            return new ThreadWithPosts({
-              board: toBoard(board!),
-              thread,
-              posts: posts.results.map(toPost),
-            });
+            const repo = yield* getRepo;
+            return yield* repo.getThread(params.id, yield* viewer(request), query.cursor);
           }),
         )
         .handle("create", ({ params, payload, request }) =>
           Effect.gen(function* () {
-            const author = yield* requireAuthor(request);
-            const board = yield* findBoard(params.slug);
-            const now = new Date().toISOString();
-            const id = crypto.randomUUID();
-            yield* db
-              .prepare(
-                `INSERT INTO threads (id, board_id, title, author, author_id, created_at, last_post_at, post_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-              )
-              .bind(id, board.id, payload.title, author.name, author.id, now, now)
-              .run();
-            yield* insertPost(id, author, payload.body);
-            return yield* findThread(id);
+            const user = yield* actor(request);
+            yield* allowWrite(user);
+            return yield* (yield* getRepo).createThread(user, params.slug, payload);
+          }),
+        )
+        .handle("update", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to edit.");
+            const thread = yield* (yield* getRepo).updateThread(user, params.id, payload);
+            yield* broadcast(thread.id, { type: "thread" });
+            return thread;
+          }),
+        )
+        .handle("delete", ({ params, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to delete.");
+            yield* (yield* getRepo).deleteThread(user, params.id);
+            yield* broadcast(params.id, { type: "thread-deleted" });
+          }),
+        )
+        .handle("moderate", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to moderate.");
+            const thread = yield* (yield* getRepo).moderateThread(user, params.id, payload);
+            yield* broadcast(thread.id, { type: "thread" });
+            return thread;
+          }),
+        )
+        .handle("solve", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to mark an answer.");
+            const thread = yield* (yield* getRepo).solveThread(user, params.id, payload.postId);
+            yield* broadcast(thread.id, { type: "thread" });
+            return thread;
           }),
         ),
     );
 
     const posts = HttpApiBuilder.group(CommunityApi, "posts", (h) =>
-      h.handle("create", ({ params, payload, request }) =>
-        Effect.gen(function* () {
-          const author = yield* requireAuthor(request);
-          const thread = yield* findThread(params.id);
-          return yield* insertPost(thread.id, author, payload.body);
-        }),
+      h
+        .handle("create", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request);
+            yield* allowWrite(user);
+            const post = yield* (yield* getRepo).createPost(user, params.id, payload.body);
+            yield* broadcast(post.threadId, { type: "post", postId: post.id });
+            return post;
+          }),
+        )
+        .handle("get", ({ params, request }) =>
+          Effect.gen(function* () {
+            const repo = yield* getRepo;
+            return yield* repo.getPost(params.id, yield* viewer(request));
+          }),
+        )
+        .handle("update", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to edit.");
+            const post = yield* (yield* getRepo).updatePost(user, params.id, payload.body);
+            yield* broadcast(post.threadId, { type: "post", postId: post.id });
+            return post;
+          }),
+        )
+        .handle("delete", ({ params, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to delete.");
+            const threadId = yield* (yield* getRepo).deletePost(user, params.id);
+            yield* broadcast(threadId, { type: "post-deleted", postId: params.id });
+          }),
+        )
+        .handle("react", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to react.");
+            yield* allowWrite(user);
+            const result = yield* (yield* getRepo).toggleReaction(user, params.id, payload.emoji);
+            yield* broadcast(result.threadId, { type: "post", postId: params.id });
+            return result.reactions;
+          }),
+        )
+        .handle("report", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to report.");
+            yield* allowWrite(user);
+            yield* (yield* getRepo).reportPost(user, params.id, payload.reason);
+          }),
+        ),
+    );
+
+    const users = HttpApiBuilder.group(CommunityApi, "users", (h) =>
+      h
+        .handle("me", ({ request }) =>
+          Effect.gen(function* () {
+            const user = yield* viewer(request);
+            return user ? yield* (yield* getRepo).me(user) : null;
+          }),
+        )
+        .handle("suggest", ({ query }) =>
+          getRepo.pipe(Effect.flatMap((repo) => repo.suggestUsers(query.q))),
+        )
+        .handle("get", ({ params, request }) =>
+          Effect.gen(function* () {
+            const repo = yield* getRepo;
+            return yield* repo.getUser(params.id, yield* viewer(request));
+          }),
+        )
+        .handle("setRole", ({ params, payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to change roles.");
+            return yield* (yield* getRepo).setRole(user, params.id, payload.role);
+          }),
+        ),
+    );
+
+    const notifications = HttpApiBuilder.group(CommunityApi, "notifications", (h) =>
+      h
+        .handle("list", ({ request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to see notifications.");
+            return yield* (yield* getRepo).listNotifications(user);
+          }),
+        )
+        .handle("markRead", ({ payload, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to see notifications.");
+            yield* (yield* getRepo).markNotificationsRead(user, payload.ids);
+          }),
+        ),
+    );
+
+    const reports = HttpApiBuilder.group(CommunityApi, "reports", (h) =>
+      h
+        .handle("list", ({ request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to moderate.");
+            return yield* (yield* getRepo).listReports(user);
+          }),
+        )
+        .handle("resolve", ({ params, request }) =>
+          Effect.gen(function* () {
+            const user = yield* actor(request, "Sign in to moderate.");
+            yield* (yield* getRepo).resolveReport(user, params.id);
+          }),
+        ),
+    );
+
+    const search = HttpApiBuilder.group(CommunityApi, "search", (h) =>
+      h.handle("search", ({ query }) =>
+        getRepo.pipe(Effect.flatMap((repo) => repo.search(query.q))),
       ),
     );
 
     const api = yield* HttpRouter.toHttpEffect(
       HttpApiBuilder.layer(CommunityApi).pipe(
-        Layer.provide([boards, threads, posts]),
+        Layer.provide([boards, threads, posts, users, notifications, reports, search]),
         Layer.provide([Etag.layer, HttpPlatformStub, Path.layer]),
         Layer.provide(
           HttpRouter.cors({
             allowedOrigins: ["*"],
-            allowedMethods: ["GET", "POST", "OPTIONS"],
+            allowedMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
             allowedHeaders: ["Content-Type"],
           }),
         ),
       ),
     );
 
-    const AVATAR_PREFIX = "/api/avatars/";
-    const AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-    const AVATAR_MAX_BYTES = 2 * 1024 * 1024;
     /** `POST /api/profile/avatar` — raw image body; stores it and points the user's image at it. */
     const uploadAvatar = (webRequest: Request) =>
       Effect.gen(function* () {
@@ -324,26 +334,17 @@ export default class Api extends Cloudflare.Worker<Api>()(
           betterAuth.api.getSession({ headers: webRequest.headers }),
         );
         if (!session) return json(401, { message: "Sign in to change your picture." });
-
-        const contentType = (webRequest.headers.get("content-type") ?? "").split(";")[0]!.trim();
-        if (!AVATAR_TYPES.has(contentType)) {
-          return json(415, { message: "Use a PNG, JPEG, WebP or GIF image." });
-        }
-        if (Number(webRequest.headers.get("content-length") ?? 0) > AVATAR_MAX_BYTES) {
-          return json(413, { message: "Image must be 2 MB or smaller." });
-        }
-        const body = yield* Effect.promise(() => webRequest.arrayBuffer());
-        if (body.byteLength === 0) return json(400, { message: "Empty upload." });
-        if (body.byteLength > AVATAR_MAX_BYTES) {
-          return json(413, { message: "Image must be 2 MB or smaller." });
-        }
+        const image = yield* readImage(webRequest, AVATAR_MAX_BYTES);
+        if (!image.ok) return image.response;
 
         const bucket = yield* avatars.raw;
         const key = `${session.user.id}/${crypto.randomUUID()}`;
-        yield* Effect.promise(() => bucket.put(key, body, { httpMetadata: { contentType } }));
-        const image = `${AVATAR_PREFIX}${key}`;
         yield* Effect.promise(() =>
-          betterAuth.api.updateUser({ body: { image }, headers: webRequest.headers }),
+          bucket.put(key, image.body, { httpMetadata: { contentType: image.contentType } }),
+        );
+        const url = `${AVATAR_PREFIX}${key}`;
+        yield* Effect.promise(() =>
+          betterAuth.api.updateUser({ body: { image: url }, headers: webRequest.headers }),
         );
 
         // Drop the previous upload, if it was one of ours.
@@ -351,13 +352,34 @@ export default class Api extends Cloudflare.Worker<Api>()(
         if (previous?.startsWith(`${AVATAR_PREFIX}${session.user.id}/`)) {
           yield* Effect.promise(() => bucket.delete(previous.slice(AVATAR_PREFIX.length)));
         }
-        return json(200, { image });
+        return json(200, { image: url });
       });
 
-    /** `GET /api/avatars/<userId>/<uuid>` — keys are never reused, so cache forever. */
-    const serveAvatar = (key: string) =>
+    /** `POST /api/uploads` — raw image body for a post; returns its URL. */
+    const uploadImage = (webRequest: Request) =>
       Effect.gen(function* () {
-        const bucket = yield* avatars.raw;
+        const user = yield* viewerOf(webRequest.headers);
+        if (!user) return json(401, { message: "Sign in to upload images." });
+        const limited = yield* allowWrite(user).pipe(
+          Effect.as(false),
+          Effect.catchTag("TooManyRequests", () => Effect.succeed(true)),
+        );
+        if (limited) return json(429, { message: "Slow down — try again in a minute." });
+        const image = yield* readImage(webRequest, UPLOAD_MAX_BYTES);
+        if (!image.ok) return image.response;
+
+        const bucket = yield* uploads.raw;
+        const key = `${user.id}/${crypto.randomUUID()}`;
+        yield* Effect.promise(() =>
+          bucket.put(key, image.body, { httpMetadata: { contentType: image.contentType } }),
+        );
+        return json(201, { url: `${UPLOAD_PREFIX}${key}` });
+      });
+
+    /** Serves an image from a bucket. Keys are never reused, so cache forever. */
+    const serveImage = (bucketRaw: typeof avatars.raw, key: string) =>
+      Effect.gen(function* () {
+        const bucket = yield* bucketRaw;
         const object = yield* Effect.promise(() => bucket.get(key));
         if (!object) return HttpServerResponse.fromWeb(new Response("Not found", { status: 404 }));
         return HttpServerResponse.fromWeb(
@@ -367,9 +389,25 @@ export default class Api extends Cloudflare.Worker<Api>()(
               "cache-control": "public, max-age=31536000, immutable",
               etag: object.httpEtag,
               "x-content-type-options": "nosniff",
+              "content-security-policy": "default-src 'none'",
             },
           }),
         );
+      });
+
+    /** `GET /api/threads/:id/live` — WebSocket for live updates, served by the thread's room. */
+    const live = (request: HttpServerRequest.HttpServerRequest, threadId: string) =>
+      Effect.gen(function* () {
+        if (request.headers["upgrade"]?.toLowerCase() !== "websocket") {
+          return json(426, { message: "Expected a WebSocket upgrade." });
+        }
+        const repo = yield* getRepo;
+        const exists = yield* repo.findThread(threadId).pipe(
+          Effect.as(true),
+          Effect.catchTag("NotFound", () => Effect.succeed(false)),
+        );
+        if (!exists) return json(404, { message: "Thread not found." });
+        return yield* rooms.getByName(threadId).fetch(request);
       });
 
     return {
@@ -386,15 +424,30 @@ export default class Api extends Cloudflare.Worker<Api>()(
           const webRequest = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
           return yield* uploadAvatar(webRequest);
         }
+        if (pathname === "/api/uploads" && request.method === "POST") {
+          const webRequest = yield* HttpServerRequest.toWeb(request).pipe(Effect.orDie);
+          return yield* uploadImage(webRequest);
+        }
         if (pathname.startsWith(AVATAR_PREFIX) && request.method === "GET") {
-          return yield* serveAvatar(pathname.slice(AVATAR_PREFIX.length));
+          return yield* serveImage(avatars.raw, pathname.slice(AVATAR_PREFIX.length));
+        }
+        if (pathname.startsWith(UPLOAD_PREFIX) && request.method === "GET") {
+          return yield* serveImage(uploads.raw, pathname.slice(UPLOAD_PREFIX.length));
+        }
+        const liveMatch = LIVE_PATH.exec(pathname);
+        if (liveMatch && request.method === "GET") {
+          return yield* live(request, decodeURIComponent(liveMatch[1]!));
         }
         return yield* api;
       }),
     };
   }).pipe(
     Effect.provide(
-      Layer.mergeAll(Cloudflare.D1.QueryDatabaseBinding, Cloudflare.R2.ReadWriteBucketBinding),
+      Layer.mergeAll(
+        Cloudflare.D1.QueryDatabaseBinding,
+        Cloudflare.R2.ReadWriteBucketBinding,
+        Cloudflare.RateLimitBinding,
+      ),
     ),
   ),
 ) {}

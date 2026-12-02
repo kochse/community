@@ -11,5 +11,5 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["alchemy.run.ts", "apps/api/src", "apps/web/worker.ts"]
+  "include": ["alchemy.run.ts", "apps/api/src", "apps/api/test", "apps/web/worker.ts"]
 }
