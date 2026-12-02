@@ -1,12 +1,12 @@
 name: Preview
 
-on: 
+on:
   pull_request:
     types: [opened, reopened, synchronize, closed]
 
 concurrency: preview-${{ github.event.number }}
 
-permissions: 
+permissions:
   contents: read
 
 env:
@@ -34,7 +34,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm alchemy deploy --stage $STAGE --yes
-      
+
   clenup:
     if: github.event.action == 'closed'
     runs-on: ubuntu-latest
